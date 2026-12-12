@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 
@@ -121,10 +122,10 @@ func (a *Agent) featureTools() []featureTool {
 		// shell. Both are act-mode only (they run commands / mutate session
 		// state), so neither sets PlanAllowed. Ordered so the model-facing
 		// definition list is deterministic.
-		out = append(out,
-			featureTool{Name: "terminal", Definition: terminalTool, Handler: handleTerminal},
-			featureTool{Name: "bash_persistent", Definition: bashPersistentTool, Handler: handleBashPersistent},
-		)
+		out = append(out, featureTool{Name: "terminal", Definition: terminalTool, Handler: handleTerminal})
+		if runtime.GOOS != "windows" {
+			out = append(out, featureTool{Name: "bash_persistent", Definition: bashPersistentTool, Handler: handleBashPersistent})
+		}
 	}
 	if a.CodeIndexEnabled() && codeIndexProviderSet(a.codeIndexCfg()) {
 		// Plan mode may search. The only writes are under .gogen/index.
@@ -499,11 +500,31 @@ func handleSearchCode(ctx context.Context, a *Agent, args map[string]any) (strin
 	if err != nil {
 		return "", err
 	}
-	subpath, _ := stringArgOptional(args, "path")
-	glob, _ := stringArgOptional(args, "glob")
+	subpath, err := stringArgOptional(args, "path")
+	if err != nil {
+		return "", err
+	}
+	glob, err := stringArgOptional(args, "glob")
+	if err != nil {
+		return "", err
+	}
 	contextLines, err := intArgOptional(args, "context_lines")
 	if err != nil {
 		return "", err
+	}
+	mode, err := stringArgOptional(args, "mode")
+	if err != nil {
+		return "", err
+	}
+	switch mode {
+	case "keywords":
+		if contextLines != 0 {
+			return "", fmt.Errorf("keywords returns one location per file; use text mode or read_file for context")
+		}
+		return a.Executor.searchKeywords(ctx, pattern, subpath, glob)
+	case "", "text":
+	default:
+		return "", fmt.Errorf("unknown search_code mode %q (want text or keywords)", mode)
 	}
 	ignoreCase, err := boolArg(args, "ignore_case", false)
 	if err != nil {
