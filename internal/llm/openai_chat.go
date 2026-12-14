@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"gogen/internal/debuglog"
@@ -800,20 +799,13 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 	params, opts := newChatRequest(body, req.base.Model)
 	stream := req.client.Chat.Completions.NewStreaming(ctx, params, opts...)
 	defer stream.Close()
-
-	// stream.Next() can block on the response body even after ctx cancel if
-	// the transport is slow to abort. Closing the stream from a watcher
-	// unblocks Next promptly (important for --web Ctrl+C).
-
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = stream.Close()
-		case <-stopWatch:
-		}
-	}()
+	// The ctx watcher (closes the stream when ctx is cancelled, which unblocks
+	// Next promptly) and the stall watchdog (OnStreamStall on a silent
+	// upstream) are shared with the responses adapter; see stream_watch.go.
+	// stream.Close is idempotent, so the watcher and the grace timers below
+	// may all close the same stream.
+	watch := startStreamWatch(ctx, stream.Close, h.OnStreamStall, streamStallAfter())
+	defer watch.stop()
 
 	acc := newStreamAccumulator()
 
@@ -828,36 +820,6 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 	// timer unblocks Next() promptly (same mechanism as the ctx watcher).
 	grace := reasoningStopGrace()
 	var stopGrace *time.Timer
-
-	// Stall watchdog: a stretch with no surfaced SSE chunk (long prefill,
-	// server-side queueing, a stalled upstream) fires OnStreamStall so hosts
-	// can show a "still waiting" state instead of a bare spinner.
-	// Informational only: chunk arrivals reset the clock, and the signal
-	// never interrupts the stream — the per-read idle deadline
-	// (streamReadIdleTimeout) remains the hard bound.
-	stallAfter := streamStallAfter()
-	var lastChunk atomic.Int64
-	lastChunk.Store(time.Now().UnixNano())
-	if stallAfter > 0 {
-		onStall := h.OnStreamStall
-		if onStall == nil {
-			onStall = func() {}
-		}
-		go func() {
-			ticker := time.NewTicker(stallAfter)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopWatch:
-					return
-				case <-ticker.C:
-					if time.Since(time.Unix(0, lastChunk.Load())) >= stallAfter {
-						onStall()
-					}
-				}
-			}
-		}()
-	}
 
 	// Usage-drain grace: once the round is finished (finish_reason seen) but
 	// the usage chunk hasn't arrived, bound the wait — a silent endpoint that
@@ -883,7 +845,7 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 	for stream.Next() {
 		// Every surfaced chunk (even a no-op delta) proves the pipe is
 		// moving: reset the stall clock.
-		lastChunk.Store(time.Now().UnixNano())
+		watch.touch()
 		if ctx.Err() != nil {
 			return streamAttempt{rendered: acc.renderedState(), err: ctx.Err()}
 		}

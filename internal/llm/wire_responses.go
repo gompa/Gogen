@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -200,49 +198,15 @@ func (t *responsesTurn) stream(ctx context.Context, h *StreamHandlers) streamAtt
 	params := responses.ResponseNewParams{Model: t.params.Model}
 	stream := t.client.Responses.NewStreaming(ctx, params, option.WithRequestBody("application/json", body))
 	defer stream.Close()
-
-	// Closing the stream from a watcher unblocks Next promptly on ctx cancel
-	// (important for --web Ctrl+C); same mechanism as the chat adapter.
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = stream.Close()
-		case <-stopWatch:
-		}
-	}()
+	// Same ctx watcher and stall watchdog as the chat adapter; see
+	// stream_watch.go.
+	watch := startStreamWatch(ctx, stream.Close, h.OnStreamStall, streamStallAfter())
+	defer watch.stop()
 
 	acc := newResponsesAccumulator()
 
-	// Stall watchdog: identical contract to the chat adapter's (no surfaced
-	// event for a while → OnStreamStall; informational only).
-	stallAfter := streamStallAfter()
-	var lastChunk atomic.Int64
-	lastChunk.Store(time.Now().UnixNano())
-	if stallAfter > 0 {
-		onStall := h.OnStreamStall
-		if onStall == nil {
-			onStall = func() {}
-		}
-		go func() {
-			ticker := time.NewTicker(stallAfter)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopWatch:
-					return
-				case <-ticker.C:
-					if time.Since(time.Unix(0, lastChunk.Load())) >= stallAfter {
-						onStall()
-					}
-				}
-			}
-		}()
-	}
-
 	for stream.Next() {
-		lastChunk.Store(time.Now().UnixNano())
+		watch.touch()
 		if ctx.Err() != nil {
 			return streamAttempt{rendered: acc.renderedState(), err: ctx.Err()}
 		}
