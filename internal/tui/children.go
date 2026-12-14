@@ -461,28 +461,7 @@ func (sp *tuiSubagentSpawner) PersistedChildren(caller *agent.Agent) []subagents
 	if sp.ws == nil || sp.ws.Store == nil || caller == nil {
 		return nil
 	}
-	list, err := sp.ws.Store.List(sp.ws.GetWorkingDir())
-	if err != nil {
-		return nil
-	}
-	var out []subagents.PersistedChild
-	for _, info := range list {
-		if info.ParentID == "" || info.ParentID != caller.SessionID {
-			continue
-		}
-		label := info.Label
-		if label == "" {
-			label = info.ID
-		}
-		out = append(out, subagents.PersistedChild{
-			ID:       info.ID,
-			Label:    label,
-			Status:   info.SubagentStatus,
-			Messages: info.MessageCount,
-			Updated:  info.UpdatedTime(),
-		})
-	}
-	return out
+	return subagents.PersistedChildrenFromStore(sp.ws.Store, sp.ws.GetWorkingDir(), caller)
 }
 
 // PersistedResult implements subagents.Host: resolve a released child from the
@@ -492,18 +471,7 @@ func (sp *tuiSubagentSpawner) PersistedResult(caller *agent.Agent, childID strin
 	if sp.ws == nil || sp.ws.Store == nil || caller == nil || childID == "" {
 		return "", false
 	}
-	info := sp.ws.Store.Info(sp.ws.GetWorkingDir(), childID)
-	if info == nil || info.ParentID != caller.SessionID {
-		return "", false
-	}
-	switch info.SubagentStatus {
-	case "success":
-		return fmt.Sprintf("Subagent %s finished.\n\n%s", childID, info.SubagentSummary), true
-	case "failed":
-		return fmt.Sprintf("Subagent %s failed.\n\n%s", childID, info.SubagentSummary), true
-	default:
-		return fmt.Sprintf("Subagent %s has no persisted terminal result yet; it may have been interrupted before completion.", childID), true
-	}
+	return subagents.PersistedResultFromStore(sp.ws.Store, sp.ws.GetWorkingDir(), caller, childID)
 }
 
 // TurnActive implements subagents.Host: a follow-up delivery turn reads as
