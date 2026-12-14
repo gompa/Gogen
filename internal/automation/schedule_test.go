@@ -31,6 +31,7 @@ func zoneAvailable(name string) bool {
 func TestNextRun(t *testing.T) {
 	ny, _ := time.LoadLocation("America/New_York")
 	berlin, _ := time.LoadLocation("Europe/Berlin")
+	santiago := mustZone("America/Santiago")
 
 	cases := []struct {
 		name     string
@@ -179,6 +180,25 @@ func TestNextRun(t *testing.T) {
 			schedule: Schedule{Kind: KindDaily, Time: "02:30", Timezone: "Europe/Berlin"},
 			after:    time.Date(2025, 3, 29, 23, 0, 0, 0, berlin),
 			want:     time.Date(2025, 3, 30, 3, 30, 0, 0, berlin),
+		},
+		{
+			// Chile advances 00:00 → 01:00 on 2025-09-07, so a daily 00:30
+			// does not exist that day. Go normalizes it to 23:30 of the
+			// PREVIOUS day; the gap repair compares the calendar date too,
+			// so the run lands just after the gap instead of an hour early
+			// on Sep 6 (which also skipped Sep 7 entirely).
+			name:     "dst/daily 00:30 in a midnight-crossing gap (America/Santiago)",
+			schedule: Schedule{Kind: KindDaily, Time: "00:30", Timezone: "America/Santiago"},
+			after:    time.Date(2025, 9, 6, 12, 0, 0, 0, santiago),
+			want:     time.Date(2025, 9, 7, 1, 30, 0, 0, santiago),
+		},
+		{
+			// The occurrence after the gap day is back on the normal wall
+			// clock: the gap repair does not shift later days.
+			name:     "dst/daily 00:30 the day after a midnight-crossing gap",
+			schedule: Schedule{Kind: KindDaily, Time: "00:30", Timezone: "America/Santiago"},
+			after:    time.Date(2025, 9, 7, 1, 30, 0, 0, santiago),
+			want:     time.Date(2025, 9, 8, 0, 30, 0, 0, santiago),
 		},
 		{
 			// Wall-clock pinning means the real-time day is 23 h on the

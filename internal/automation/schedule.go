@@ -185,12 +185,38 @@ func nextHourly(minute int, after time.Time, loc *time.Location) time.Time {
 // one real hour forward. A candidate that normalized LATER (an
 // implementation picking the other side of the gap) is left as-is — an
 // hour late is acceptable, an hour early is not.
-func fixDSTGap(candidate time.Time, hh, mm int, loc *time.Location) time.Time {
+//
+// day names the calendar day the schedule asked for (its Y/M/D in loc). The
+// date is part of the comparison, not just hh:mm: a zone whose gap crosses
+// midnight (America/Santiago advances 00:00 → 01:00) normalizes a requested
+// 00:30 onto 23:30 of the PREVIOUS day, whose minute-of-day is larger than
+// the requested one. Comparing the clock alone read that as "after" and left
+// the run an hour early, on the wrong day.
+func fixDSTGap(candidate time.Time, day time.Time, hh, mm int, loc *time.Location) time.Time {
 	w := candidate.In(loc)
-	if w.Hour()*60+w.Minute() >= hh*60+mm {
+	if wallAtOrAfter(w, day.In(loc), hh, mm) {
 		return candidate
 	}
 	return candidate.Add(time.Hour)
+}
+
+// wallAtOrAfter reports whether w's wall-clock reading is at or after the
+// calendar date of day (both in the same location) at hh:mm. The date is
+// compared first and lexicographically, so a wall time that normalized back
+// across midnight reads as BEFORE the requested time instead of wrapping
+// its minute-of-day.
+func wallAtOrAfter(w, day time.Time, hh, mm int) bool {
+	wy, wm, wd := w.Date()
+	dy, dm, dd := day.Date()
+	switch {
+	case wy != dy:
+		return wy > dy
+	case wm != dm:
+		return wm > dm
+	case wd != dd:
+		return wd > dd
+	}
+	return w.Hour()*60+w.Minute() >= hh*60+mm
 }
 
 // nextDayActive reports whether the calendar day of `day` fires for the
@@ -218,7 +244,7 @@ func nextDaily(kind string, hh, mm int, weekdays map[int]bool, after time.Time, 
 		if !nextDayActive(kind, weekdays, day) {
 			continue
 		}
-		candidate := fixDSTGap(time.Date(day.Year(), day.Month(), day.Day(), hh, mm, 0, 0, loc), hh, mm, loc)
+		candidate := fixDSTGap(time.Date(day.Year(), day.Month(), day.Day(), hh, mm, 0, 0, loc), day, hh, mm, loc)
 		if candidate.After(after) {
 			return candidate
 		}
