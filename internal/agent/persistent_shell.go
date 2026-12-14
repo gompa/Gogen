@@ -159,11 +159,29 @@ func (s *persistentShell) Run(ctx context.Context, command string, timeout time.
 		if found := bytes.Index(data[scanFrom:], markerBytes); found >= 0 {
 			idx = scanFrom + found
 		}
+		markerLineIncomplete := false
+		markerFalsePositive := false
 		if idx >= 0 {
 			if out, code, pwd, consumed, ok := parseShellMarker(data, idx, len(marker)); ok {
 				s.buf.Next(consumed)
 				s.outMu.Unlock()
 				return out, code, pwd, nil
+			}
+			// The parse failed. When no newline follows the marker yet, the
+			// completion line is merely incomplete (the read loop appends in
+			// chunks, so a poll can observe it mid-line): the overlap offset
+			// below starts PAST the marker itself, so without clamping the
+			// next poll would skip the marker and never parse the now-complete
+			// line — the command would hang until the deadline and the shell
+			// would be killed even though it finished. Rescan from the marker
+			// start instead. When a newline IS present but the line does not
+			// parse, this occurrence is a false positive inside the command's
+			// output: resume just past it so a real marker between it and the
+			// buffer tail is not skipped by the overlap jump.
+			if bytes.IndexByte(data[idx+len(markerBytes):], '\n') < 0 {
+				markerLineIncomplete = true
+			} else {
+				markerFalsePositive = true
 			}
 		}
 		// Keep a marker-length overlap so a marker split across two polls is
@@ -171,6 +189,18 @@ func (s *persistentShell) Run(ctx context.Context, command string, timeout time.
 		nextScan := len(data) - (len(markerBytes) - 1)
 		if nextScan < 0 {
 			nextScan = 0
+		}
+		switch {
+		case markerLineIncomplete:
+			// Rescan from the marker start: the completed line must be
+			// re-parsed, and the overlap alone would skip past the marker.
+			nextScan = idx
+		case markerFalsePositive:
+			// Advance one byte past the false occurrence: every later
+			// occurrence (including one straddling the buffer tail) is still
+			// searched, and a still-split tail marker is caught by the next
+			// poll's no-match overlap.
+			nextScan = idx + 1
 		}
 		prevLen = len(data)
 		scanFrom = nextScan
