@@ -30,7 +30,18 @@ type codeIndexDoneMsg struct {
 func (m *Model) Init() tea.Cmd {
 	// The sidebar tick loop runs for the whole program lifetime (a no-op
 	// while the panel is hidden) so toggling can never fork a second loop.
-	return tea.Batch(m.textarea.Focus(), sidebarTickCmd())
+	cmds := []tea.Cmd{m.textarea.Focus(), sidebarTickCmd()}
+	// A background model change (restore validation) that landed before the
+	// program existed is delivered here. The runner must not send it inline:
+	// Program.Send is an unbuffered handoff to the event loop, which only
+	// starts once p.Run reaches its loop — an inline send from the main
+	// goroutine would park it on the channel forever (the startup hang a
+	// fast local-model validation used to trigger).
+	if m.pendingModelChanged {
+		m.pendingModelChanged = false
+		cmds = append(cmds, func() tea.Msg { return modelChangedMsg{} })
+	}
+	return tea.Batch(cmds...)
 }
 
 // Update implements the Bubble Tea update contract; the per-message dispatch

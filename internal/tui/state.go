@@ -114,6 +114,11 @@ type Model struct {
 	// programStopped latches when the event loop exits, so host posts made by
 	// the teardown sweep are dropped instead of blocking on a dead channel.
 	programStopped atomic.Bool
+	// pendingModelChanged carries a background model change (restore
+	// validation) that landed before the event loop existed. Init delivers it
+	// as a message: Program.Send is an unbuffered handoff to the loop, so the
+	// runner must not send inline before p.Run starts the loop.
+	pendingModelChanged bool
 
 	// Sidebar panel (unified session list — web parity). Resize keys live
 	// in viewport/sidebar focus so they never collide with text entry.

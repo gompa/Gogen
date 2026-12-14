@@ -236,11 +236,12 @@ func (t *TUI) Run(ctx context.Context) {
 		})
 	}
 	// A validation finishing before Run started would have missed the
-	// program; drain the pending flag so the first render already reflects
-	// the change.
-	if t.modelChanged.Swap(false) {
-		p.Send(modelChangedMsg{})
-	}
+	// program; hand the pending flag to the Model so Init delivers it once
+	// the event loop exists. Sending it inline here would deadlock: Send is
+	// an unbuffered handoff to the loop, and the loop only starts inside
+	// p.Run below (a fast local-model validation routinely lands before this
+	// point, parking the main goroutine on the send forever).
+	m.pendingModelChanged = t.modelChanged.Swap(false)
 
 	_, runErr := p.Run()
 	// The loop is gone: host posts from the teardown sweep below would block
