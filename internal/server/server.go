@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -629,21 +630,47 @@ func (s *Server) handleWSSessionAction(ws *wsConn, ctx context.Context, pane **s
 	s.writeSessionCommandResult(ws, ctx, *pane, result, err)
 }
 
-// Start serves the web UI until ctx is cancelled or the listener fails.
-// On cancel it force-closes WebSockets and the HTTP listener so shutdown
-// is not blocked by hijacked connections, then returns so the caller can
-// FlushSession (Ctrl+C / SIGTERM in --web mode).
-func (s *Server) Start(ctx context.Context, addr string) error {
+// Listen binds addr and applies the bind policy — a non-loopback bind needs
+// an auth token and warns when TLS is off — without serving yet. It is split
+// out of Start so a caller can read the address the listener actually got:
+// an ephemeral ":0" bind reports its real port only here, which is what lets
+// a caller print a usable URL before serving (and what the tunnel needs,
+// which dials the bound address).
+func (s *Server) Listen(addr string) (net.Listener, error) {
 	s.loopbackBind = IsLoopbackBind(addr)
 	if !s.loopbackBind {
 		if s.authToken == "" {
-			return fmt.Errorf("non-loopback bind %q requires an auth token; set GOGEN_WEB_TOKEN or web_auth_token", addr)
+			return nil, fmt.Errorf("non-loopback bind %q requires an auth token; set GOGEN_WEB_TOKEN or web_auth_token", addr)
 		}
 		if s.tlsCertFile == "" || s.tlsKeyFile == "" {
 			log.Printf("WARNING: non-loopback bind %q without TLS — auth token is sent in plain text. Set GOGEN_WEB_TLS_CERT and GOGEN_WEB_TLS_KEY (or web_tls_cert_file / web_tls_key_file) for encryption.", addr)
 		}
 		log.Printf("listening on non-loopback %s with token auth", addr)
 	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen on %q: %w", addr, err)
+	}
+	return ln, nil
+}
+
+// Start binds addr and serves the web UI until ctx is cancelled. It is
+// Listen followed by Serve; callers that need the bound address (a printed
+// URL, an ephemeral ":0" port) call the two separately.
+func (s *Server) Start(ctx context.Context, addr string) error {
+	ln, err := s.Listen(addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, ln)
+}
+
+// Serve serves the web UI on ln until ctx is cancelled or the listener
+// fails. On cancel it force-closes WebSockets and the HTTP listener so
+// shutdown is not blocked by hijacked connections, then returns so the
+// caller can FlushSession (Ctrl+C / SIGTERM in --web mode). It takes
+// ownership of ln and closes it when Serve returns.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.HandleWS)
 	mux.HandleFunc("/ws/editor", s.HandleWSEditor)
@@ -658,7 +685,6 @@ func (s *Server) Start(ctx context.Context, addr string) error {
 	// are deliberately left unset so no whole-request deadline can interfere
 	// with a hijacked connection's own framing.
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -668,9 +694,9 @@ func (s *Server) Start(ctx context.Context, addr string) error {
 	go func() {
 		var err error
 		if s.tlsCertFile != "" && s.tlsKeyFile != "" {
-			err = srv.ListenAndServeTLS(s.tlsCertFile, s.tlsKeyFile)
+			err = srv.ServeTLS(ln, s.tlsCertFile, s.tlsKeyFile)
 		} else {
-			err = srv.ListenAndServe()
+			err = srv.Serve(ln)
 		}
 		errCh <- err
 	}()

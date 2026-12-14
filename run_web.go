@@ -92,7 +92,17 @@ func runWeb(ctx context.Context, a *agent.Agent, cfg *config.Config, restoredMod
 		fmt.Printf("build: %s (%s)\n", rev, bi.GoVersion)
 	}
 
-	// Print the onboarding link (and QR for phones) before Start so the UI
+	// Bind before printing: the printed URLs must carry the port the listener
+	// actually got, so an ephemeral ":0" bind prints a usable address rather
+	// than port 0. Listen also applies the bind policy (a non-loopback bind
+	// needs an auth token), so a rejected bind fails here with a clear error.
+	ln, err := s.Listen(addr)
+	if err != nil {
+		return err
+	}
+	addr = ln.Addr().String()
+
+	// Print the onboarding link (and QR for phones) before serving so the UI
 	// is reachable the moment the listener is up. When token auth is active
 	// the link and QR carry a short-lived pairing code — never the long-lived
 	// token — so a photographed link/QR goes dead quickly, and the token is
@@ -135,11 +145,11 @@ func runWeb(ctx context.Context, a *agent.Agent, cfg *config.Config, restoredMod
 	} else {
 		fmt.Printf("Open http://%s\n", displayAddrFor(addr))
 	}
-	// Listen first so the UI can connect immediately. Provider model
-	// validation and context-limit lookup continue in the background.
+	// Serve in the background so the UI can connect immediately. Provider
+	// model validation and context-limit lookup continue in parallel.
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- s.Start(ctx, addr)
+		errCh <- s.Serve(ctx, ln)
 	}()
 	go func() {
 		a.ValidateRestoredModel(context.Background(), restoredModel)
