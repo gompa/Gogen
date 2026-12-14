@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gogen/internal/config"
+	"gogen/internal/filelock"
 	"gogen/internal/ioutil"
 	"gogen/internal/projectfile"
 )
@@ -142,11 +143,17 @@ func defaultBoardIndex() *boardIndex {
 	}
 }
 
-// BoardManager is the project-wide kanban board. Thread-safe. The web server
-// shares ONE manager across all session agents (like MCPRegistry), so claims
-// and moves serialize in-process; the TUI/CLI agent owns its own. Different
-// tickets never interfere on disk (one file per ticket); a same-ticket
-// write from two separate gogen processes is last-write-wins.
+// BoardManager is the project-wide kanban board. Thread-safe.
+//
+// The web server shares ONE manager across all session agents (like
+// MCPRegistry), so claims and moves serialize in-process; the TUI/CLI agent
+// owns its own. Across processes the board directory is serialized by an
+// advisory file lock (see beginMutation): the index carries next_id AND the
+// per-column order, so without it two gogen processes working on the same
+// board (a --web host beside a TUI, or an automation child running
+// `gogen -p` with the board tool) handed out the same next_id and dropped
+// each other's index entries. Different tickets share that index, so they do
+// interfere on disk; the lock is what makes the load-modify-save atomic.
 type BoardManager struct {
 	mu         sync.Mutex
 	dir        string
@@ -232,6 +239,42 @@ func boardDirFor(workingDir string, globalMode bool) string {
 
 func (m *BoardManager) indexPath() string         { return filepath.Join(m.dir, "index.json") }
 func (m *BoardManager) itemPath(id string) string { return filepath.Join(m.dir, id+".json") }
+
+// boardLockFile is the advisory cross-process lock file of a board
+// directory. It sits beside index.json and is never one of the store files
+// (internal/filelock: a lock on a renamed-away inode protects nothing), and
+// the rebuild scan ignores it because it does not end in .json.
+const boardLockFile = "board.lock"
+
+// beginMutation takes the in-process mutex AND the board directory's advisory
+// cross-process lock, returning the release func that drops both (file lock
+// first, then the mutex).
+//
+// Every mutating operation opens with it, before it loads the index, so the
+// whole load-modify-save is atomic against another gogen process on the same
+// board directory — not just against another goroutine in this process. The
+// index carries next_id and the per-column order, so without the file lock
+// two processes hand out the same id and each rewrites the index from its
+// own copy, dropping the other's tickets from the board.
+//
+// The directory is created here because the lock file lives in it and
+// filelock requires the parent to exist; a mutator writes there anyway.
+func (m *BoardManager) beginMutation() (func(), error) {
+	m.mu.Lock()
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	lock, err := filelock.Acquire(filepath.Join(m.dir, boardLockFile))
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		_ = lock.Release()
+		m.mu.Unlock()
+	}, nil
+}
 
 // loadIndexLocked reads the index, falling back to a fresh index when the
 // file is absent and to a rebuild from ticket files when it is corrupt.
@@ -486,8 +529,11 @@ func (m *BoardManager) AttachAgent(id, sessionID, by string) (string, error) {
 	if sessionID == "" {
 		return "", fmt.Errorf("agent session id is required")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -507,8 +553,11 @@ func (m *BoardManager) AttachAgent(id, sessionID, by string) (string, error) {
 // moves the ticket back to the backlog so it can be started again. Used
 // when the agent session a ticket points at no longer exists (deleted).
 func (m *BoardManager) ResetAgent(id, by string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -550,8 +599,11 @@ func (m *BoardManager) ResetAgent(id, by string) (string, error) {
 // design — the claim already logs the start, and the stored options only
 // pre-fill the popover on the next start.
 func (m *BoardManager) SetStartOptions(id, model, prompt, thinkingLevel string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return err
 	}
@@ -594,8 +646,11 @@ func (m *BoardManager) onReviewNeeded() func(item BoardItem, by string) {
 // matches what the auto-review trigger applies and what the popover
 // pre-fills.
 func (m *BoardManager) SetReviewOptions(id, model, thinkingLevel, by string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -621,8 +676,11 @@ func (m *BoardManager) AttachReviewAgent(id, sessionID, by string) (string, erro
 	if sessionID == "" {
 		return "", fmt.Errorf("review session id is required")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -645,8 +703,11 @@ func (m *BoardManager) Add(title, description, priority, by string) (string, err
 	if title == "" {
 		return "", fmt.Errorf("board item title is required")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -679,8 +740,11 @@ func (m *BoardManager) Add(title, description, priority, by string) (string, err
 // non-empty. An edit that changes nothing is a no-op (no activity entry);
 // otherwise an "edited …" entry listing the changed fields is appended.
 func (m *BoardManager) Update(id string, upd BoardUpdate, by string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -732,8 +796,11 @@ func (m *BoardManager) Update(id string, upd BoardUpdate, by string) (string, er
 
 // Claim assigns the ticket to by and moves it to in_progress.
 func (m *BoardManager) Claim(id, by string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -789,8 +856,11 @@ func (m *BoardManager) Move(id, column, by string) (string, error) {
 			fireReviewHook()
 		}
 	}()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -828,8 +898,11 @@ func (m *BoardManager) Block(id, reason, by string) (string, error) {
 	if reason == "" {
 		return "", fmt.Errorf("block reason is required")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -858,8 +931,11 @@ func (m *BoardManager) Comment(id, text, by string) (string, error) {
 	if text == "" {
 		return "", fmt.Errorf("comment text is required")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -876,8 +952,11 @@ func (m *BoardManager) Comment(id, text, by string) (string, error) {
 
 // Done marks a ticket done (done_at set; moving out of done clears it).
 func (m *BoardManager) Done(id, by string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}
@@ -906,8 +985,11 @@ func (m *BoardManager) Done(id, by string) (string, error) {
 // claimed/in-progress card is allowed — the user is the boss; a subagent
 // mid-work on the card simply gets "item not found" on its next operation.
 func (m *BoardManager) Delete(id string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	release, err := m.beginMutation()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := m.loadIndexLocked(); err != nil {
 		return "", err
 	}

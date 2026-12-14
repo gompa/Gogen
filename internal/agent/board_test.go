@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"gogen/internal/contextmgr"
+	"gogen/internal/filelock"
 	"gogen/internal/llm"
 	llmtest "gogen/internal/llm/llmtest"
 )
@@ -71,10 +72,10 @@ func TestBoardLifecycle(t *testing.T) {
 	if !strings.Contains(out, "#1") {
 		t.Fatalf("add output = %q, want #1", out)
 	}
-	// One ticket file + index.json.
+	// One ticket file + index.json + the cross-process lock file.
 	entries, _ := os.ReadDir(m.dir)
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 files (index + ticket), got %d", len(entries))
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 files (index + ticket + lock), got %d", len(entries))
 	}
 
 	list, err := m.List()
@@ -372,6 +373,70 @@ func TestBoardClaimConcurrency(t *testing.T) {
 	}
 	if !strings.Contains(show, "in_progress") {
 		t.Fatalf("ticket should be in_progress:\n%s", show)
+	}
+}
+
+// TestBoardTwoManagersDoNotLoseTickets stands for two gogen processes on one
+// board directory (a --web host beside a TUI, or an automation child running
+// `gogen -p` with the board tool). index.json carries next_id AND the
+// per-column order, so without the cross-process lock the two writers hand out
+// the same ids and each rewrites the index from its own copy — 80 successful
+// Adds left 42 tickets on the board. Every Add must survive.
+//
+// Skipped on a platform whose filelock is a no-op (see internal/filelock):
+// there the lock degrades to the in-process mutex and two managers in one test
+// binary do not exclude each other.
+func TestBoardTwoManagersDoNotLoseTickets(t *testing.T) {
+	if !filelock.Supported() {
+		t.Skip("cross-process file lock unsupported on this platform")
+	}
+	dir := t.TempDir()
+	m1 := NewBoardManager(dir, false)
+	m2 := NewBoardManager(dir, false)
+
+	const perManager = 40
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	added := 0
+	add := func(m *BoardManager, prefix string) {
+		for i := 0; i < perManager; i++ {
+			if _, err := m.Add(fmt.Sprintf("%s%d", prefix, i), "", "", prefix); err != nil {
+				t.Errorf("add %s%d: %v", prefix, i, err)
+				return
+			}
+			mu.Lock()
+			added++
+			mu.Unlock()
+		}
+	}
+	wg.Add(2)
+	go func() { defer wg.Done(); add(m1, "A") }()
+	go func() { defer wg.Done(); add(m2, "B") }()
+	wg.Wait()
+
+	snap, err := m1.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 2*perManager || len(snap.Items) != added {
+		t.Fatalf("board lost tickets: %d successful Adds, %d tickets on the board", added, len(snap.Items))
+	}
+	seen := map[string]bool{}
+	for _, it := range snap.Items {
+		if seen[it.ID] {
+			t.Fatalf("duplicate ticket id #%s", it.ID)
+		}
+		seen[it.ID] = true
+	}
+	// The on-disk index agrees: a fresh manager (the next process) sees the
+	// same board.
+	fresh := NewBoardManager(dir, false)
+	snap2, err := fresh.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap2.Items) != len(snap.Items) {
+		t.Fatalf("reopened board has %d tickets, want %d", len(snap2.Items), len(snap.Items))
 	}
 }
 
