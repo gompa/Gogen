@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"log"
 	"os"
@@ -403,19 +404,64 @@ func (s *Store) Info(workingDir, id string) *SessionInfo {
 }
 
 // loadRawLabel loads a session file and returns the full first user message.
+//
+// Only the first labelled message is decoded (see firstUserMessage): a
+// session file carries its whole transcript, and this runs from List for
+// every entry whose stored label is a legacy 50-char truncation, so decoding
+// the history to read message zero made a listing that triggers the
+// migration parse every byte of every candidate session.
 func (s *Store) loadRawLabel(workingDir, id string) string {
 	data, err := ioutil.ReadFileRetry(s.path(workingDir, id))
 	if err != nil {
 		return ""
 	}
-	var f file
-	if err := json.Unmarshal(data, &f); err != nil {
+	m, ok := firstUserMessage(data)
+	if !ok {
 		return ""
 	}
-	if len(f.Messages) == 0 {
-		return ""
+	return llm.SessionLabel([]llm.Message{m})
+}
+
+// firstUserMessage streams a session snapshot just far enough to return the
+// message llm.SessionLabel would label from: the first user-role message with
+// non-empty content. Everything before the "messages" key is skipped as raw
+// JSON, and the array is decoded element by element, so the rest of the
+// transcript is never unmarshaled. It mirrors the label rule exactly (role
+// "user", trimmed content non-empty); a file that cannot be read this way
+// reports ok=false and the caller leaves the stored label alone.
+func firstUserMessage(data []byte) (llm.Message, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return llm.Message{}, false
 	}
-	return llm.SessionLabel(f.Messages)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return llm.Message{}, false
+		}
+		key, _ := keyTok.(string)
+		if key != "messages" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return llm.Message{}, false
+			}
+			continue
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+			return llm.Message{}, false
+		}
+		for dec.More() {
+			var m llm.Message
+			if err := dec.Decode(&m); err != nil {
+				return llm.Message{}, false
+			}
+			if m.Role == "user" && strings.TrimSpace(m.Content) != "" {
+				return m, true
+			}
+		}
+		return llm.Message{}, false
+	}
+	return llm.Message{}, false
 }
 
 // writeIndex writes the session metadata index atomically.
