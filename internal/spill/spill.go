@@ -667,9 +667,14 @@ func readFileTail(path string, max int) string {
 		start = 0
 	}
 	buf := make([]byte, st.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+	// n, not len(buf): a file that shrank between the Stat and the read fills
+	// only n bytes and io.EOF is expected here — keeping the unwritten tail
+	// would append NUL bytes to the preview.
+	n, err := f.ReadAt(buf, start)
+	if err != nil && err != io.EOF {
 		return ""
 	}
+	buf = buf[:n]
 	// A tail cut can land mid-rune: skip the continuation bytes (at most
 	// utf8.UTFMax-1 of them) so the preview never starts with invalid
 	// UTF-8.
