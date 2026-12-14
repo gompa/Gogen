@@ -195,9 +195,63 @@ func TestLocalWindowRefreshAfterInference(t *testing.T) {
 				m.NoteInference()
 				m.EnsureContextLimit(t.Context())
 			}
-			if m.ResolvedContextLimit() != 6144 || requests.Load() != 2 || props.Load() > 1 {
+			// The idle router is probed once cold and once after inference;
+			// the retry throttle keeps the later rounds from re-probing.
+			if m.ResolvedContextLimit() != 6144 || requests.Load() != 2 || props.Load() > 2 {
 				t.Fatalf("loaded probe: %+v, %d catalogs, %d props", m.Snapshot(nil, nil), requests.Load(), props.Load())
 			}
 		})
+	}
+}
+
+// TestRouterIdleWindowResolvesInAuto is the regression test for a local router
+// reached through a public hostname (llama-route): its catalog advertises only
+// context_length while the model is idle, so Auto used to fall back to the
+// provisional budget and never recover — the /props answer that names the model
+// (and carries the serving n_ctx) was never requested. The serving window must
+// resolve on the first probe, without waiting for an inference to load it.
+func TestRouterIdleWindowResolvesInAuto(t *testing.T) {
+	var props atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[{"id":"m","owned_by":"llama-route","context_length":1048576,"meta":{"llamaswap":{"peerID":"chonk"}},"status":{"value":"unloaded"}}]}`)
+		case "/props":
+			props.Add(1)
+			if q := r.URL.Query(); q.Get("model") != "m" || q.Get("autoload") != "false" {
+				t.Errorf("bad props query %s", r.URL)
+			}
+			fmt.Fprint(w, `{"model_alias":"m","default_generation_settings":{"n_ctx":1048576}}`)
+		default:
+			t.Errorf("unrelated probe %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var p llm.OpenAIProvider
+	p.SetEndpointCatalog(llm.NewEndpointCatalog())
+	if err := p.SetProfiles([]llm.ProviderProfile{{Name: "default", BaseURL: srv.URL + "/v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SetModel("m"); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []struct{ name, mode string }{{"auto", "auto"}, {"custom", "custom"}, {"legacy", ""}} {
+		t.Run(mode.name, func(t *testing.T) {
+			m := NewManager(&p, Settings{ContextManagement: mode.mode})
+			m.EnsureContextLimit(t.Context())
+			s := m.Snapshot(nil, nil)
+			if !s.LimitResolved || s.Limit != 1048576 || s.ContextSource != "runtime" {
+				t.Fatalf("%q window = %+v, want the resolved 1048576 runtime window", mode.name, s)
+			}
+			if got := m.ResolvedContextLimit(); got != 1048576 {
+				t.Fatalf("ResolvedContextLimit = %d, want 1048576", got)
+			}
+		})
+	}
+	if props.Load() == 0 {
+		t.Fatal("/props was never probed")
 	}
 }

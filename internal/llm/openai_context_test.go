@@ -149,6 +149,48 @@ func TestContextWindowOnlyQueriesSelectedRoute(t *testing.T) {
 	}
 }
 
+// TestRouterOwnersAreProbed pins the owner allowlist for router-style hosts:
+// their catalog carries no per-model n_ctx while a model is idle, so the
+// /props runtime probe must not depend on the endpoint looking local. A public
+// hostname (a port-forward to the same router) is not "local" by address.
+func TestRouterOwnersAreProbed(t *testing.T) {
+	for _, tc := range []struct {
+		owner string
+		local bool
+		meta  map[string]any
+		want  bool
+	}{
+		{"llama-route", false, nil, true},
+		{"llama-route", false, map[string]any{"llamaswap": map[string]any{}}, true},
+		{"LLAMA-ROUTE", false, nil, true},
+		{"basalt", false, nil, true},
+		{"llama.cpp", false, nil, true},
+		{"strata", false, nil, true},
+		{"vllm", false, nil, false},
+		{"vllm", true, nil, false},
+		{"", true, map[string]any{"n_ctx": float64(4096)}, true},
+		{"", false, map[string]any{"n_ctx": float64(4096)}, false},
+		{"hosted", true, map[string]any{"n_ctx": float64(4096)}, true},
+	} {
+		t.Run(fmt.Sprintf("%q/local=%t", tc.owner, tc.local), func(t *testing.T) {
+			if got := shouldProbeContextProps(tc.local, tc.owner, tc.meta); got != tc.want {
+				t.Fatalf("shouldProbeContextProps(%t, %q, %v) = %t, want %t", tc.local, tc.owner, tc.meta, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestContextEndpointHintsRouterNames(t *testing.T) {
+	for _, host := range []string{"llama-route", "basalt", "strata", "llama-server"} {
+		if local, _ := contextEndpointHints("http://" + host + ":8080/v1"); !local {
+			t.Fatalf("%s should be treated as a local endpoint", host)
+		}
+	}
+	if local, _ := contextEndpointHints("http://ai.mh-bomb.nl:8080/v1"); local {
+		t.Fatal("a public hostname must not be treated as a local endpoint")
+	}
+}
+
 func TestContextWindowMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name, entry, props string
@@ -156,7 +198,15 @@ func TestContextWindowMetadata(t *testing.T) {
 		source             string
 	}{
 		{"strata", `{"id":"m","owned_by":"strata","context_length":65536,"meta":{"n_ctx":4096,"n_ctx_train":131072}}`, `{}`, 4096, "runtime"},
-		{"unloaded", `{"id":"m","owned_by":"llamacpp","status":{"value":"unloaded"},"meta":{"n_ctx":1024},"limit":{"context":32768}}`, "", 32768, "catalog"},
+		{"unloaded", `{"id":"m","owned_by":"llamacpp","status":{"value":"unloaded"},"meta":{"n_ctx":1024},"limit":{"context":32768}}`, `{}`, 32768, "catalog"},
+		// A router answers /props read-only for an idle model, so its
+		// identity-confirmed window is the serving window even while the
+		// catalog still calls the model unloaded (llama-route / basalt shape).
+		{"llama-route idle", `{"id":"m","owned_by":"llama-route","context_length":1048576,"meta":{"llamaswap":{"peerID":"chonk"}},"status":{"value":"unloaded"}}`, `{"model_alias":"m","default_generation_settings":{"n_ctx":1048576}}`, 1048576, "runtime"},
+		// The same answer without a matching identity is not trusted for an
+		// unloaded entry; the advertised capacity stays the catalog value.
+		{"llama-route unconfirmed props", `{"id":"m","owned_by":"llama-route","context_length":1048576,"meta":{"llamaswap":{}},"status":{"value":"unloaded"}}`, `{"default_generation_settings":{"n_ctx":1048576}}`, 1048576, "catalog"},
+		{"basalt idle", `{"id":"m","owned_by":"basalt","status":{"value":"unloaded"},"meta":{}}`, `{"model_alias":"m","default_generation_settings":{"n_ctx":65536}}`, 65536, "runtime"},
 		{"not loaded", `{"id":"m","loaded":false,"meta":{"n_ctx":1024,"n_ctx_train":131072}}`, "", 0, ""},
 		{"wrong props model", `{"id":"m","owned_by":"llama.cpp","max_context_length":16384}`, `{"model":"other","default_generation_settings":{"n_ctx":512}}`, 16384, "catalog"},
 		{"unloaded props", `{"id":"m","owned_by":"strata"}`, `{"status":"unloaded","default_generation_settings":{"n_ctx":512}}`, 0, ""},

@@ -115,9 +115,13 @@ func (p *OpenAIProvider) ProbeContextWindow(ctx context.Context, afterLoad bool)
 	case (!listed || doc != nil) && probeProps:
 		// A cached "unloaded" can predate the first turn. A fresh scoped
 		// /props response may now confirm that model, but never promote
-		// an unloaded catalog entry's own n_ctx.
-		if warm || afterLoad || !unavailable {
-			if n := p.propsContextWindow(ctx, prof, ref.ID); n > 0 {
+		// an unloaded catalog entry's own n_ctx. A router answers /props
+		// read-only (autoload=false) for an idle model, so its answer is
+		// requested even while the entry is unloaded — and then only
+		// accepted when it names the requested model, because an unloaded
+		// entry is exactly where a sibling model's window could leak in.
+		if warm || afterLoad || !unavailable || isRouterOwner(owner) {
+			if n := p.propsContextWindow(ctx, prof, ref.ID, unavailable); n > 0 {
 				return n, "runtime", true, nil
 			}
 		}
@@ -172,9 +176,24 @@ func matchingContextModel(models []catalogModel, ref ModelRef, ollama bool) (doc
 	return doc, listed
 }
 
+// isRouterOwner reports whether owner names a router-style host: a server
+// that selects the model per request and serves runtime metadata through
+// /props for models it has not loaded yet (llama.cpp router mode, llama-route,
+// Strata, basalt). The owner string is the only signal available when such a
+// server's catalog lists no per-model n_ctx — which is the normal shape for an
+// idle router model — so these owners are probed even when the entry looks
+// unloaded.
+func isRouterOwner(owner string) bool {
+	switch strings.ToLower(strings.TrimSpace(owner)) {
+	case "llamacpp", "llama.cpp", "llama-cpp", "strata",
+		"llama-route", "llamaroute", "llama_route", "basalt":
+		return true
+	}
+	return false
+}
+
 func shouldProbeContextProps(local bool, owner string, meta map[string]any) bool {
-	switch strings.ToLower(owner) {
-	case "llamacpp", "llama.cpp", "llama-cpp", "strata":
+	if isRouterOwner(owner) {
 		return true
 	}
 	return local && (owner == "" || meta["n_ctx"] != nil || meta["n_ctx_train"] != nil)
@@ -189,7 +208,7 @@ func contextEndpointHints(baseURL string) (local, ollama bool) {
 	ip := net.ParseIP(host)
 	local = host == "localhost" || ip.IsLoopback() || ip.IsPrivate() || strings.HasSuffix(host, ".local")
 	switch host {
-	case "llamacpp", "llama.cpp", "llama-cpp", "llama-server", "strata":
+	case "llamacpp", "llama.cpp", "llama-cpp", "llama-server", "strata", "llama-route", "basalt":
 		local = true // common service names on container networks
 	}
 	return local, u.Port() == "11434" || host == "ollama"
@@ -238,7 +257,12 @@ func (p *OpenAIProvider) ollamaContextWindow(ctx context.Context, prof *provider
 	return alias
 }
 
-func (p *OpenAIProvider) propsContextWindow(ctx context.Context, prof *providerProfile, id string) int {
+// propsContextWindow reads the serving window from llama.cpp GET /props.
+// requireIdentity makes an answer acceptable only when the response itself
+// names the requested model: that is the confirmation a router's answer needs
+// while the catalog still marks the model unloaded, where an unscoped or
+// sibling-model response would otherwise pass for the requested model's window.
+func (p *OpenAIProvider) propsContextWindow(ctx context.Context, prof *providerProfile, id string, requireIdentity bool) int {
 	target := llamaPropsURL(prof.baseURL, id)
 	if target == "" {
 		return 0
@@ -250,10 +274,19 @@ func (p *OpenAIProvider) propsContextWindow(ctx context.Context, prof *providerP
 	}
 	// Single-model servers may ignore ?model. Reject a conflicting explicit
 	// identity; model_path is a filesystem path, not the wire alias.
+	named := false
 	for _, key := range []string{"id", "model", "model_id", "model_alias"} {
-		if name, _ := props[key].(string); name != "" && name != id {
+		name, _ := props[key].(string)
+		if name == "" {
+			continue
+		}
+		if name != id {
 			return 0
 		}
+		named = true
+	}
+	if requireIdentity && !named {
+		return 0
 	}
 	settings, _ := props["default_generation_settings"].(map[string]any)
 	return jsonNumberToInt(settings["n_ctx"])
