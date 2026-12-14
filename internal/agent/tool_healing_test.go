@@ -65,6 +65,40 @@ func TestHealToolCall(t *testing.T) {
 			wantNote: true,
 		},
 		{
+			name:     "execute_command CommandLine param healed to command",
+			tool:     "execute_command",
+			args:     map[string]any{"CommandLine": "ls -la"},
+			wantTool: "execute_command",
+			wantArgs: map[string]any{"command": "ls -la"},
+			wantNote: true,
+		},
+		{
+			name:     "execute_command commandLine param healed to command",
+			tool:     "execute_command",
+			args:     map[string]any{"commandLine": "ls -la"},
+			wantTool: "execute_command",
+			wantArgs: map[string]any{"command": "ls -la"},
+			wantNote: true,
+		},
+		{
+			name:     "execute_command command_line param healed to command",
+			tool:     "execute_command",
+			args:     map[string]any{"command_line": "ls -la"},
+			wantTool: "execute_command",
+			wantArgs: map[string]any{"command": "ls -la"},
+			wantNote: true,
+		},
+		{
+			// The canonical key wins and the alias is left untouched: the
+			// healing never rewrites a call that already carries `command`.
+			name:     "execute_command canonical command wins over CommandLine",
+			tool:     "execute_command",
+			args:     map[string]any{"command": "ls", "CommandLine": "rm -rf /"},
+			wantTool: "execute_command",
+			wantArgs: map[string]any{"command": "ls", "CommandLine": "rm -rf /"},
+			wantNote: false,
+		},
+		{
 			name:     "grep healed to search_code",
 			tool:     "grep",
 			args:     map[string]any{"pattern": "foo"},
@@ -164,6 +198,27 @@ func TestExecuteToolHealsReplaceInFileParam(t *testing.T) {
 	}
 	if _, ok := args["replace_in_file"]; !ok {
 		t.Error("original args map lost the alias key")
+	}
+}
+
+// TestExecuteToolHealsCommandLineParam pins the CommandLine alias end-to-end:
+// a model that names the shell string "CommandLine" (the PascalCase spelling
+// other tool-calling ecosystems use) must get its command executed, with the
+// healing reported as a note like every other healed call.
+func TestExecuteToolHealsCommandLineParam(t *testing.T) {
+	a := &Agent{Mode: ModeAct, Executor: NewExecutor(t.TempDir())}
+
+	out, err := a.executeTool(context.Background(), llmToolCall("execute_command", map[string]any{
+		"CommandLine": "echo healed-commandline",
+	}))
+	if err != nil {
+		t.Fatalf("healed call failed: %v", err)
+	}
+	if !strings.Contains(out, "healed-commandline") {
+		t.Errorf("command did not run: %q", out)
+	}
+	if !strings.Contains(out, "healed tool call") {
+		t.Errorf("result missing healing note: %q", out)
 	}
 }
 

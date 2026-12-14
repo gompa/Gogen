@@ -24,13 +24,19 @@ var toolNameAliases = map[string]string{
 //     replacement text under that key);
 //   - execute_command: the model uses the Unix shorthand "cmd" for the
 //     command string, which otherwise fails the dispatch with
-//     `missing required argument "command"`.
+//     `missing required argument "command"`;
+//   - execute_command: some tool-calling ecosystems name the shell string
+//     "CommandLine" (PascalCase) or "commandLine"/"command_line"; the same
+//     failure, so the variants are accepted too.
 var argAliases = map[string]map[string]string{
 	"replace_in_file": {
 		"replace_in_file": "replace",
 	},
 	"execute_command": {
-		"cmd": "command",
+		"cmd":          "command",
+		"CommandLine":  "command",
+		"commandLine":  "command",
+		"command_line": "command",
 	},
 }
 
