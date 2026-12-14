@@ -107,32 +107,44 @@ func walkFiles(root string) (string, []string, error) {
 // readIndexable reads one file through a Root. A missing, non-regular, or
 // oversized file, or one with a NUL in its probe, is skipped. The text is
 // released as soon as the caller finishes chunking the file.
-func readIndexable(r *os.Root, rel string) (string, bool) {
+//
+// The returned fileStat describes the file that was actually opened (its
+// handle is stat'ed, not the path), so a caller may record it as the identity
+// of the bytes it just read: a rename between the Lstat and the Open cannot
+// pair one file's timestamp with another's content.
+func readIndexable(r *os.Root, rel string) (string, fileStat, bool) {
 	name := filepath.FromSlash(rel)
 	info, err := r.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxFileBytes {
-		return "", false
+		return "", fileStat{}, false
 	}
 	f, err := r.Open(name)
 	if err != nil {
-		return "", false
+		return "", fileStat{}, false
 	}
 	defer f.Close()
+	// Stat the open handle: the recorded size/mtime must describe the bytes
+	// read below, or an unchanged-file cache hit would trust a timestamp that
+	// belongs to a previous version of the file.
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || opened.Size() > MaxFileBytes {
+		return "", fileStat{}, false
+	}
 	probe := make([]byte, ProbeBytes)
 	n, err := io.ReadFull(f, probe)
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return "", false
+		return "", fileStat{}, false
 	}
 	probe = probe[:n]
 	if bytes.IndexByte(probe, 0) >= 0 {
-		return "", false
+		return "", fileStat{}, false
 	}
 	rest, err := io.ReadAll(io.LimitReader(f, int64(MaxFileBytes)+1-int64(n)))
 	if err != nil || int64(n)+int64(len(rest)) > MaxFileBytes {
-		return "", false
+		return "", fileStat{}, false
 	}
 	body := append(probe, rest...)
-	return string(body), true
+	return string(body), fileStat{size: opened.Size(), modTime: opened.ModTime()}, true
 }
 
 // outsideLink reports whether target, or any component between root and

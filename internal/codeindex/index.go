@@ -27,6 +27,12 @@ var ErrNoModel = errors.New("code index model is not set")
 // was published, or an error when that read fails.
 var testAfterPublish func(root string)
 
+// testRefreshRead, when non-nil, runs after refresh read and chunked one
+// file from disk; a per-file cache hit does not call it. Test-only seam: it
+// lets a test assert that an unchanged tree is served from the cache without
+// a read or a parse. Production leaves it nil.
+var testRefreshRead func(rel string)
+
 // Index is the vector store for one working directory. Its mutex is its own
 // lock and is never taken while holding an agent lock. Callers take that
 // lock only through the methods that touch the store or the watch: Search,
@@ -79,6 +85,16 @@ type Index struct {
 	// still names the same generation. A legacy index (no generation
 	// names) is not cached.
 	cached *stored
+
+	// files caches the chunk list of each indexed file from the last
+	// refresh, keyed by relative path, and filesID is the Identity it was
+	// computed with. Guarded by mu. It is what keeps a search from reading
+	// and tree-sitter parsing every file in the tree on every call: an
+	// unchanged file (same size and mtime, see cachedFile) only needs its
+	// recorded spans, and the vectors come from the stored index. A
+	// different identity — and with it different chunking — drops it.
+	files   map[string]cachedFile
+	filesID Identity
 }
 
 // Open returns the index for workingDir. It does not create .gogen/index.
@@ -119,6 +135,10 @@ func (ix *Index) SetWorkingDir(dir string) {
 	ix.cached = nil
 	ix.approx = nil
 	ix.approxGen = ""
+	// The per-file cache is keyed by relative path, so it describes the old
+	// folder only.
+	ix.files = nil
+	ix.filesID = Identity{}
 	ix.setProgress(Progress{Phase: PhaseIdle})
 	if meta, ok := loadMeta(ix.root); ok {
 		ix.setProgress(Progress{Phase: PhaseIdle, FilesTotal: meta.Files, ChunksTotal: meta.Chunks, Indexed: true})
@@ -362,18 +382,49 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 		return ix.fail(prev, err)
 	}
 
+	// Per-file chunk cache: reuse the recorded spans of files whose size and
+	// mtime are unchanged since the last refresh (see cachedFile), so an
+	// unchanged tree is neither re-read nor re-parsed by tree-sitter. Only an
+	// index that already holds the vectors (reuse) can take that path, and
+	// cachedFileHit verifies every chunk's vector is present first.
+	var cache map[string]cachedFile
+	if reuse && ix.filesID == fileCacheKey(id) {
+		cache = ix.files
+	}
+	cacheNext := make(map[string]cachedFile, len(rels))
+
 	for _, rel := range rels {
 		if err := ctx.Err(); err != nil {
 			ix.setProgress(prev)
 			return ix.loaded(false, err)
 		}
-		text, ok := readIndexable(root, rel)
+		if reuse {
+			if entry, found := cache[rel]; found {
+				if hit, ok := cachedFileHit(entry, root, rel, known); ok {
+					for _, d := range hit {
+						rows = append(rows, pending{disk: d, vec: known[chunkKey{Path: d.Path, Hash: d.Hash}]})
+						if len(rows) > maxChunks {
+							return ix.fail(prev, errors.New("code index is too large"))
+						}
+					}
+					cacheNext[rel] = entry
+					continue
+				}
+			}
+		}
+		text, st, ok := readIndexable(root, rel)
 		if !ok {
 			continue
 		}
 		parts := ChunkSource(rel, text, id.ChunkLines, id.ChunkOverlap, id.EmbedTokens)
-		for _, c := range parts {
-			row := pending{disk: diskChunk{Path: c.Path, Start: c.Start, End: c.End, Hash: c.Hash}}
+		if testRefreshRead != nil {
+			testRefreshRead(rel)
+		}
+		chunks := make([]diskChunk, len(parts))
+		for i, c := range parts {
+			d := diskChunk{Path: c.Path, Start: c.Start, End: c.End, Hash: c.Hash}
+			chunks[i] = d
+			row := pending{disk: d}
 			if reuse {
 				if v, ok := known[chunkKey{Path: c.Path, Hash: c.Hash}]; ok {
 					row.vec = v
@@ -399,10 +450,17 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 				batchTokens += tok
 			}
 		}
+		cacheNext[rel] = cachedFile{stat: st, at: time.Now(), chunks: chunks}
 	}
 	if err := flush(); err != nil {
 		return handleFlushError(err)
 	}
+	// The recorded chunk lists describe the tree as it is now. They are only
+	// ever a shortcut — cachedFileHit re-checks each file's stat and that the
+	// stored index still holds its vectors — so a publish that fails below
+	// cannot make a later refresh trust a chunk the index does not have.
+	ix.files = cacheNext
+	ix.filesID = fileCacheKey(id)
 	if !didEmbed && reuse && sameChunks(old, rows) {
 		// Nothing changed. A legacy index is migrated once to a named
 		// generation, so later searches can use the cached generation.

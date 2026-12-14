@@ -420,7 +420,7 @@ func TestWalkFilesThroughSymlinkedWorkingDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	text, ok := readIndexable(r, rels[0])
+	text, _, ok := readIndexable(r, rels[0])
 	if !ok || !strings.Contains(text, "alpha") {
 		t.Fatalf("text = %q ok=%v", text, ok)
 	}
