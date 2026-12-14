@@ -947,7 +947,7 @@ func TestReplaceFileKeepsDestination(t *testing.T) {
 	if err := os.WriteFile(dst, []byte("old\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := replaceFile(filepath.Join(dir, "missing", "meta.json.tmp"), dst)
+	err := replaceFile(pathFS{}, filepath.Join(dir, "missing", "meta.json.tmp"), dst)
 	if err == nil {
 		t.Fatal("missing temp renamed")
 	}

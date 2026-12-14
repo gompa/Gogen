@@ -248,7 +248,7 @@ func publish(root string, meta metaFile, chunks []diskChunk, vectors [][]float32
 		return err
 	}
 	defer r.Close()
-	if err := restoreReplacedRoot(r); err != nil {
+	if err := restoreReplaced(r, "meta.json"); err != nil {
 		return err
 	}
 	gen, err := newGeneration()
@@ -291,7 +291,7 @@ func publish(root string, meta metaFile, chunks []diskChunk, vectors [][]float32
 		_ = r.Remove(meta.VectorsFile)
 		return err
 	}
-	if err := replaceFileRoot(r, tmp, "meta.json"); err != nil {
+	if err := replaceFile(r, tmp, "meta.json"); err != nil {
 		_ = r.Remove(meta.ChunksFile)
 		_ = r.Remove(meta.VectorsFile)
 		_ = r.Remove(tmp)
@@ -331,42 +331,67 @@ func writeNewFile(r *os.Root, name string, body []byte) error {
 	return nil
 }
 
-// restoreReplacedRoot is restoreReplaced for a Root: a crash between the two
-// renames of replaceFileRoot leaves only meta.json.bak.
-func restoreReplacedRoot(r *os.Root) error {
-	if _, err := r.Lstat("meta.json"); err == nil {
+// replaceFS is the minimal filesystem surface the meta.json replace helpers
+// need. *os.Root provides it directly, and pathFS adapts the os package, so
+// the path-based and root-based callers share one implementation of the
+// rename dance instead of two copies that can drift.
+type replaceFS interface {
+	Lstat(name string) (fs.FileInfo, error)
+	Rename(oldpath, newpath string) error
+	Remove(name string) error
+}
+
+// pathFS runs the replace helpers on the filesystem directly, outside an
+// os.Root. The names it is given are full paths.
+type pathFS struct{}
+
+func (pathFS) Lstat(name string) (fs.FileInfo, error) { return os.Lstat(name) }
+func (pathFS) Rename(oldpath, newpath string) error   { return os.Rename(oldpath, newpath) }
+func (pathFS) Remove(name string) error               { return os.Remove(name) }
+
+// restoreReplaced puts dst back when a crash between the two renames of
+// replaceFile left only its .bak. A dst that is already there is left alone.
+func restoreReplaced(fsys replaceFS, dst string) error {
+	if _, err := fsys.Lstat(dst); err == nil {
 		return nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if _, err := r.Lstat("meta.json.bak"); err == nil {
-		return r.Rename("meta.json.bak", "meta.json")
+	if _, err := fsys.Lstat(dst + ".bak"); err == nil {
+		return fsys.Rename(dst+".bak", dst)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
-// replaceFileRoot puts tmp in dst's place through a Root. On Windows a rename
-// does not replace, so dst is renamed aside first and put back if the new
-// name cannot be moved in.
-func replaceFileRoot(r *os.Root, tmp, dst string) error {
+// replaceFile puts tmp in dst's place. The previous dst is renamed aside
+// first and put back if the new name cannot be moved in, so a failure does
+// not delete the only good copy (on Windows a rename does not replace). A dst
+// that is missing but has a .bak — the crash window between the two renames —
+// is restored first.
+func replaceFile(fsys replaceFS, tmp, dst string) error {
 	bak := dst + ".bak"
-	if _, err := r.Lstat(dst); err == nil {
-		_ = r.Remove(bak)
-		if err := r.Rename(dst, bak); err != nil {
+	if _, err := fsys.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
+		if err := restoreReplaced(fsys, dst); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	} else if err != nil {
 		return err
 	}
-	if err := r.Rename(tmp, dst); err != nil {
-		if _, statErr := r.Lstat(bak); statErr == nil {
-			_ = r.Rename(bak, dst)
+	if _, err := fsys.Lstat(dst); err == nil {
+		_ = fsys.Remove(bak)
+		if err := fsys.Rename(dst, bak); err != nil {
+			return err
+		}
+	}
+	if err := fsys.Rename(tmp, dst); err != nil {
+		if _, statErr := fsys.Lstat(bak); statErr == nil {
+			_ = fsys.Rename(bak, dst)
 		}
 		return err
 	}
-	_ = r.Remove(bak)
+	_ = fsys.Remove(bak)
 	return nil
 }
 
@@ -451,41 +476,4 @@ func sweepGenerations(root, chunksName, vectorsName string) {
 			_ = os.Remove(filepath.Join(root, name))
 		}
 	}
-}
-
-// restoreReplaced puts a meta.json back when a crash left only its .bak.
-func restoreReplaced(dst string) {
-	if _, err := os.Stat(dst); err == nil {
-		return
-	}
-	bak := dst + ".bak"
-	if _, err := os.Stat(bak); err == nil {
-		_ = os.Rename(bak, dst)
-	}
-}
-
-// replaceFile puts tmp in dst's place. The previous dst is renamed aside
-// first and put back if the new name cannot be moved in, so a failure does
-// not delete the only good copy. On Windows a rename does not replace.
-func replaceFile(tmp, dst string) error {
-	bak := dst + ".bak"
-	if _, err := os.Stat(dst); os.IsNotExist(err) {
-		restoreReplaced(dst)
-	} else if err != nil {
-		return err
-	}
-	if _, err := os.Stat(dst); err == nil {
-		_ = os.Remove(bak)
-		if err := os.Rename(dst, bak); err != nil {
-			return err
-		}
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		if _, statErr := os.Stat(bak); statErr == nil {
-			_ = os.Rename(bak, dst)
-		}
-		return err
-	}
-	_ = os.Remove(bak)
-	return nil
 }

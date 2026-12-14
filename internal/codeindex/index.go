@@ -271,7 +271,7 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 
 	prev := ix.Snapshot()
 	metaPath, _, _ := indexPaths(ix.root)
-	restoreReplaced(metaPath)
+	_ = restoreReplaced(pathFS{}, metaPath)
 	ix.setProgress(Progress{Phase: PhaseWalking, FilesTotal: prev.FilesTotal, ChunksTotal: prev.ChunksTotal})
 	walkRoot, rels, err := walkFiles(ix.dir)
 	if err != nil {
