@@ -156,12 +156,27 @@ const (
 	// each test spawns one, and the WS handler is reachable as fast as a
 	// client can send messages.
 	DefaultMCPProbeMaxConcurrent = 2
-	// maxMCPProbeTimeoutSecs bounds the CONFIGURED probe ceiling. A typed
-	// value beyond a day is clamped there, so the seconds→time.Duration
-	// multiply below cannot overflow into a negative (which would resolve to
-	// the floor, i.e. the opposite of what was asked).
-	maxMCPProbeTimeoutSecs = 24 * 60 * 60
+	// MaxTimeoutSecs bounds every seconds-valued timeout option before it is
+	// turned into a time.Duration. A value beyond a day is clamped there, so
+	// the multiply cannot overflow int64 into a negative duration (which
+	// every consumer reads as "unset" or "already expired" — the opposite of
+	// what was asked). One day is far above any real timeout and still exact.
+	MaxTimeoutSecs = 24 * 60 * 60
 )
+
+// SecondsDuration converts a configured second count into a Duration, clamped
+// to [0, MaxTimeoutSecs]. Callers keep their own "<= 0 means the default"
+// handling; this only guarantees the result is a usable, non-negative
+// duration that cannot have overflowed.
+func SecondsDuration(secs int) time.Duration {
+	if secs <= 0 {
+		return 0
+	}
+	if secs > MaxTimeoutSecs {
+		secs = MaxTimeoutSecs
+	}
+	return time.Duration(secs) * time.Second
+}
 
 // MCPServerConfig describes one MCP stdio server entry. Tags cover both the
 // JSON env-var form (GOGEN_MCP_SERVERS) and the YAML project-file form.
@@ -727,14 +742,14 @@ func (c *Config) MCPNested() bool {
 // MCPProbeTimeoutCeiling returns the effective ceiling on a settings-modal MCP
 // connection test. Zero (unset) means DefaultMCPProbeTimeoutSecs; an absurd
 // configured value is clamped to a day so the seconds→Duration multiply stays
-// exact (see maxMCPProbeTimeoutSecs). A value below one second cannot be
+// exact (see MaxTimeoutSecs). A value below one second cannot be
 // expressed — the ceiling is a duration in whole seconds.
 func (c *Config) MCPProbeTimeoutCeiling() time.Duration {
 	secs := DefaultMCPProbeTimeoutSecs
 	if c != nil {
 		secs = Effective(c.MCPProbeTimeoutSecs, DefaultMCPProbeTimeoutSecs)
 	}
-	secs = min(secs, maxMCPProbeTimeoutSecs)
+	secs = min(secs, MaxTimeoutSecs)
 	secs = max(secs, 1)
 	return time.Duration(secs) * time.Second
 }

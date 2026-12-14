@@ -231,10 +231,12 @@ func MaxInitTimeout(servers []config.MCPServerConfig) time.Duration {
 
 // initTimeoutFor resolves how long one server's initialize + tools/list may
 // take: the entry's init_timeout_secs when set (0 = default), else
-// defaultInitTimeout.
+// defaultInitTimeout. config.SecondsDuration clamps the value, so an absurd
+// entry cannot overflow the seconds→Duration multiply into a negative timeout
+// (which context.WithTimeout would treat as already expired).
 func initTimeoutFor(s config.MCPServerConfig) time.Duration {
-	if s.InitTimeoutSecs > 0 {
-		return time.Duration(s.InitTimeoutSecs) * time.Second
+	if d := config.SecondsDuration(s.InitTimeoutSecs); d > 0 {
+		return d
 	}
 	return defaultInitTimeout
 }
@@ -245,8 +247,8 @@ func initTimeoutFor(s config.MCPServerConfig) time.Duration {
 // config layer never produces; negative values fall back to the default so a
 // typo cannot remove the safety net.
 func callTimeoutFor(s config.MCPServerConfig) time.Duration {
-	if s.ToolTimeoutSecs > 0 {
-		return time.Duration(s.ToolTimeoutSecs) * time.Second
+	if d := config.SecondsDuration(s.ToolTimeoutSecs); d > 0 {
+		return d
 	}
 	return defaultCallTimeout
 }

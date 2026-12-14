@@ -253,7 +253,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(m *WSMessage) *int { return &m.CommandIdleTimeoutSecs })
 		f.normalize = nonNegInt("commandIdleTimeoutSecs")
 		f.applyLive = func(s *Server, r *config.Config) {
-			s.ws.Exec.SetIdleTimeout(time.Duration(r.CommandIdleTimeoutSecs) * time.Second)
+			s.ws.Exec.SetIdleTimeout(config.SecondsDuration(r.CommandIdleTimeoutSecs))
 		}
 		f.sample = 45
 		add(f)

@@ -3,7 +3,6 @@ package tui
 import (
 	"strconv"
 	"strings"
-	"time"
 
 	"gogen/internal/agent"
 	"gogen/internal/codeindex"
@@ -501,7 +500,7 @@ func applySetting(h *settingsHost, key string, c *config.Config) {
 		}
 	case "commandIdleTimeoutSecs":
 		if ws != nil {
-			ws.Exec.SetIdleTimeout(time.Duration(c.CommandIdleTimeoutSecs) * time.Second)
+			ws.Exec.SetIdleTimeout(config.SecondsDuration(c.CommandIdleTimeoutSecs))
 		}
 	case "contextLimit":
 		h.eachAgent(func(a *agent.Agent) {
