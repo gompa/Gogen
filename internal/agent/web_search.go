@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"gogen/internal/textutil"
+
 	"golang.org/x/net/html"
 )
 
@@ -310,10 +312,9 @@ func searchBrave(ctx context.Context, query string, maxResults int, apiKey strin
 		return "", fmt.Errorf("brave read: %w", err)
 	}
 	if resp.StatusCode != 200 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 200 {
-			msg = msg[:200]
-		}
+		// Rune-safe clip: a byte cut can split a multi-byte character and put
+		// invalid UTF-8 into the tool error.
+		msg := textutil.TruncateRunes(strings.TrimSpace(string(body)), 200)
 		return "", fmt.Errorf("brave api %d: %s", resp.StatusCode, msg)
 	}
 
