@@ -335,24 +335,34 @@ func (r *Resolver) load() error {
 		}
 		return nil
 	}
+	cachePath := r.cachePath
 	r.mu.RUnlock()
 
+	// Cold: read and PARSE the on-disk cache outside the lock. The registry is
+	// large (a project's models.json is ~13 MB), and decoding it under the
+	// write lock blocked every other lookup in the process — pricing, context
+	// limits, effort lists — for hundreds of milliseconds. Two callers racing
+	// on a cold start may both decode; only the first one's result is
+	// installed, and the duplicate is bounded by that one race.
+	diskData, diskMTime, diskErr := readDiskCacheFunc(cachePath)
+	usable := diskErr == nil && usableRegistry(diskData)
+
 	r.mu.Lock()
+	if r.data == nil && usable && r.cachePath == cachePath {
+		// fetchedAt follows the file's mtime: refreshAsync below then only
+		// fetches when the cache is actually older than cacheTTL.
+		r.setDataAtLocked(diskData, diskMTime)
+	}
+	// Whether this call installed the cache or another one did while we were
+	// decoding, decide from the state now in memory. A path changed by
+	// SetCachePath meanwhile leaves r.data nil, and the next lookup reloads
+	// from the new path.
 	if r.data != nil {
 		stale := time.Since(r.fetchedAt) >= cacheTTL
 		r.mu.Unlock()
 		if stale {
 			r.refreshAsync()
 		}
-		return nil
-	}
-
-	if diskData, diskMTime, diskErr := r.readDiskCache(); diskErr == nil && usableRegistry(diskData) {
-		// fetchedAt follows the file's mtime: refreshAsync below then only
-		// fetches when the cache is actually older than cacheTTL.
-		r.setDataAtLocked(diskData, diskMTime)
-		r.mu.Unlock()
-		r.refreshAsync()
 		return nil
 	}
 	r.mu.Unlock()
@@ -460,13 +470,23 @@ func (r *Resolver) fetchRemote() (registry, []byte, error) {
 	return reg, raw, nil
 }
 
+// readDiskCacheFunc is the on-disk reader load uses. A package variable so a
+// test can interleave a SetCachePath between the decode and the install (the
+// decode runs outside the lock, so that window exists); production leaves it
+// pointing at readDiskCache.
+var readDiskCacheFunc = readDiskCache
+
 // readDiskCache reads the cache returned by writeDiskCache, also returning the
 // file's mtime so the caller can age the loaded registry (see setDataAtLocked).
-func (r *Resolver) readDiskCache() (registry, time.Time, error) {
-	if r.cachePath == "" {
+//
+// cachePath is passed explicitly rather than read from r.cachePath: load runs
+// this decode outside the lock, where SetCachePath may swap the field, so the
+// caller snapshots the path first and compares it again before installing.
+func readDiskCache(cachePath string) (registry, time.Time, error) {
+	if cachePath == "" {
 		return nil, time.Time{}, fmt.Errorf("no cache path configured")
 	}
-	f, err := os.Open(r.cachePath)
+	f, err := os.Open(cachePath)
 	if err != nil {
 		return nil, time.Time{}, err
 	}

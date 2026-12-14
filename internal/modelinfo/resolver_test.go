@@ -895,3 +895,91 @@ func TestFetchRemoteBoundsRegistryDownload(t *testing.T) {
 		})
 	}
 }
+
+// TestConcurrentColdLoadFromDiskCache: several lookups racing on a cold
+// resolver all decode the same cache and must all succeed. The decode runs
+// outside the write lock, so one caller installs the registry and the others
+// find it already there on the re-check.
+func TestConcurrentColdLoadFromDiskCache(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "models.json")
+	writeRegistry(t, cache, sampleRegistry())
+
+	r := NewResolver(cache)
+	r.url = "http://127.0.0.1:1" // unreachable: only the disk cache may answer
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			lim, err := r.ResolveContextLimit("https://opencode.ai/zen/v1", "claude-opus-4-8")
+			if err == nil && lim.Context != 1000000 {
+				t.Errorf("worker %d: Context=%d, want 1000000", i, lim.Context)
+			}
+			errs[i] = err
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d: ResolveContextLimit: %v", i, err)
+		}
+	}
+}
+
+// TestSetCachePathDuringColdLoadIsNotUndone pins the one race the lock-free
+// disk decode introduced: SetCachePath clears the registry while a decode of
+// the OLD path is in flight outside the lock. That decode must not install its
+// result afterwards — the next lookup has to read the new path.
+func TestSetCachePathDuringColdLoadIsNotUndone(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "old", "models.json")
+	newPath := filepath.Join(dir, "new", "models.json")
+	writeRegistry(t, oldPath, sampleRegistry())
+	// The new cache holds a different registry: one model on its own endpoint.
+	var next registry
+	if err := json.Unmarshal([]byte(`{
+	  "other": {"id": "other", "models": {"only-model": {
+	    "id": "only-model",
+	    "limit": {"context": 4242, "output": 100},
+	    "api": {"chat-completions": {"base_url": "https://new.example/v1"}}
+	  }}}
+	}`), &next); err != nil {
+		t.Fatal(err)
+	}
+	writeRegistry(t, newPath, next)
+
+	r := NewResolver(oldPath)
+	r.url = "http://127.0.0.1:1" // unreachable: only the disk cache may answer
+
+	// Wrap the reader so SetCachePath lands between the decode and the install.
+	orig := readDiskCacheFunc
+	t.Cleanup(func() { readDiskCacheFunc = orig })
+	readDiskCacheFunc = func(cachePath string) (registry, time.Time, error) {
+		reg, mtime, err := orig(cachePath)
+		r.SetCachePath(newPath)
+		return reg, mtime, err
+	}
+
+	r.Warm() // cold load; the install must be refused (path changed)
+	readDiskCacheFunc = orig
+
+	r.mu.RLock()
+	installed := r.data != nil
+	r.mu.RUnlock()
+	if installed {
+		t.Fatal("stale cache from the old path was installed after SetCachePath")
+	}
+
+	// The next lookup reads (and installs) the new path's registry.
+	lim, err := r.ResolveContextLimit("https://new.example/v1", "only-model")
+	if err != nil {
+		t.Fatalf("ResolveContextLimit after path switch: %v", err)
+	}
+	if lim.Context != 4242 {
+		t.Fatalf("Context=%d, want 4242 (the new cache)", lim.Context)
+	}
+}
