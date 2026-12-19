@@ -385,6 +385,13 @@ type featureWiring struct {
 	jobNoticeHookMu sync.RWMutex
 	jobNoticeHook   func(summary string)
 
+	// hubChat is the host's link to the homebase hub chat room (hub_chat.go).
+	// Boxed behind an atomic pointer because an interface is not a pointer
+	// type; the hub_chat tool is gated on it being installed, so a host with
+	// no homebase (TUI/CLI) — or a web host with the hub disabled — exposes no
+	// hub tool at all. The host flips it live with the enable switch.
+	hubChat atomic.Pointer[hubChatBox]
+
 	// codeIndex is the shared vector store for the working folder. It is not
 	// a field grown onto Agent: the workspace owns one pointer and every
 	// session reads it. Its mutex is its own lock. The progress callback

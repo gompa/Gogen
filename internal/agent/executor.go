@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -28,6 +29,10 @@ const (
 // may run without producing any output before it is killed.
 const defaultCommandIdleTimeout = time.Duration(config.DefaultCommandIdleTimeoutSecs) * time.Second
 
+// defaultCommandMaxDuration is the default wall-clock ceiling on one foreground
+// execute_command call (config command_max_duration_secs).
+const defaultCommandMaxDuration = time.Duration(config.DefaultCommandMaxDurationSecs) * time.Second
+
 type Executor struct {
 	wdMu         sync.RWMutex
 	WorkingDir   string // read via GetWorkingDir; write via SetWorkingDir
@@ -48,6 +53,7 @@ type Executor struct {
 	sandboxMode     string        // off, bwrap
 	maxToolOutput   int           // max bytes retained in-memory per command (0 = unbounded)
 	cmdIdleTimeout  time.Duration // max no-output duration for foreground commands (0 = default)
+	cmdMaxDuration  time.Duration // wall-clock cap for foreground commands (0 = default)
 	liveMu          sync.RWMutex
 }
 
@@ -185,8 +191,9 @@ func (e *Executor) maxToolOutputBytes() int {
 // SetIdleTimeout sets the maximum time a foreground execute_command may run
 // without producing any output before it is killed (config
 // command_idle_timeout_secs; <= 0 = the default). Any output resets the
-// window, so a slow command that keeps printing runs to completion; there
-// is no wall-clock cap. Background jobs are unaffected.
+// window, so a slow command that keeps printing runs past the idle timeout;
+// the separate wall-clock cap (SetMaxCommandDuration) bounds total runtime.
+// Background jobs are unaffected.
 func (e *Executor) SetIdleTimeout(timeout time.Duration) {
 	e.liveMu.Lock()
 	e.cmdIdleTimeout = timeout
@@ -198,6 +205,24 @@ func (e *Executor) idleTimeout() time.Duration {
 	e.liveMu.RLock()
 	defer e.liveMu.RUnlock()
 	return e.cmdIdleTimeout
+}
+
+// SetMaxCommandDuration sets the wall-clock ceiling on one foreground
+// execute_command call, regardless of how much output it produces (config
+// command_max_duration_secs; <= 0 = the default). It complements the idle
+// timeout: a command that keeps printing forever never trips the idle killer,
+// so this bounds it instead. Background jobs are unaffected.
+func (e *Executor) SetMaxCommandDuration(timeout time.Duration) {
+	e.liveMu.Lock()
+	e.cmdMaxDuration = timeout
+	e.liveMu.Unlock()
+}
+
+// maxCommandDuration returns the current wall-clock command cap (0 = default).
+func (e *Executor) maxCommandDuration() time.Duration {
+	e.liveMu.RLock()
+	defer e.liveMu.RUnlock()
+	return e.cmdMaxDuration
 }
 
 // IdleTimeoutDuration returns the current foreground-command idle timeout
@@ -254,6 +279,42 @@ func (e *Executor) ReadFileRawBytes(path string) ([]byte, error) {
 		return nil, err
 	}
 	return os.ReadFile(secure)
+}
+
+// ReadFileRawBytesLimit is ReadFileRawBytes bounded to max bytes. A file larger
+// than max is rejected WITHOUT reading it in full: it is stat-ed first, and the
+// read itself goes through an io.LimitReader capped at max+1 so a file that
+// grew between the stat and the read is still rejected rather than buffered
+// whole. This keeps an intended size limit from being a post-hoc check on an
+// already-read buffer (REVIEW_FINDINGS #8).
+func (e *Executor) ReadFileRawBytesLimit(path string, max int64) ([]byte, error) {
+	secure, err := e.SecurePath(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(secure)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("path is a directory, use list_files to explore contents")
+	}
+	if info.Size() > max {
+		return nil, fmt.Errorf("file too large (%d bytes; max %d)", info.Size(), max)
+	}
+	f, err := os.Open(secure)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("file too large (> %d bytes)", max)
+	}
+	return data, nil
 }
 
 // ReadFileRange reads a file with optional 1-based line offset and line limit.
@@ -592,14 +653,16 @@ func (e *Executor) WriteFile(path string, content string) error {
 	if err != nil {
 		return err
 	}
-	_, err = os.Stat(secure)
-	if err == nil {
-		return fmt.Errorf("file already exists: %s. Use patch_file or replace_in_file to edit existing files instead of write_file", path)
-	}
-	if !os.IsNotExist(err) {
+	// Atomic create-only publish: O_CREATE|O_EXCL refuses to overwrite a file
+	// that another writer created after any preliminary Stat check, closing the
+	// check-then-rename race (REVIEW_FINDINGS #12).
+	if err := ioutil.WriteFileExclusive(secure, []byte(e.newFileContent(secure, content)), defaultFilePerm); err != nil {
+		if errors.Is(err, ioutil.ErrFileExists) {
+			return fmt.Errorf("file already exists: %s. Use patch_file or replace_in_file to edit existing files instead of write_file", path)
+		}
 		return err
 	}
-	return ioutil.WriteFileAtomic(secure, []byte(e.newFileContent(secure, content)), defaultFilePerm)
+	return nil
 }
 
 // OverwriteFile creates or overwrites a file under the working directory.
@@ -644,13 +707,21 @@ func (e *Executor) ExecuteCommand(ctx context.Context, command string) (string, 
 	// Idle timeout: a foreground command that produces no output for the
 	// configured window is killed. Any output resets the window, so a
 	// slow-but-alive command (a long build that keeps printing) runs to
-	// completion, while a hung one cannot block the turn forever — there
-	// is no wall-clock cap.
+	// completion, while a hung one cannot block the turn forever.
 	idle := e.idleTimeout()
 	if idle <= 0 {
 		idle = defaultCommandIdleTimeout
 	}
-	cmdCtx, cancelIdle := context.WithCancel(ctx)
+	// Wall-clock cap: a command that keeps producing output never trips the
+	// idle killer, so bound its TOTAL runtime here too (REVIEW_FINDINGS #11).
+	// A caller-supplied deadline on ctx still applies and wins if earlier.
+	maxDur := e.maxCommandDuration()
+	if maxDur <= 0 {
+		maxDur = defaultCommandMaxDuration
+	}
+	timeoutCtx, cancelMax := context.WithTimeout(ctx, maxDur)
+	defer cancelMax()
+	cmdCtx, cancelIdle := context.WithCancel(timeoutCtx)
 	defer cancelIdle()
 	done := make(chan struct{})
 	defer close(done)
@@ -679,6 +750,9 @@ func (e *Executor) ExecuteCommand(ctx context.Context, command string) (string, 
 		}
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return outStr, fmt.Errorf("command cancelled: %s", command)
+		}
+		if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+			return outStr, fmt.Errorf("command exceeded the maximum duration of %s: %s", maxDur.Round(time.Second), command)
 		}
 		return outStr, err
 	}

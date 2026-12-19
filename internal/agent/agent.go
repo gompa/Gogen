@@ -12,10 +12,10 @@ import (
 // The unexported state is grouped into embedded domain structs
 // (sessionPersist, sessionStats, sessionMemory, compactionState,
 // backgroundState, featureWiring, subagentWiring, toolRegistry,
-// turnCounters, turnYield, sessionMeta, terminalState), defined in the
-// matching domain files; their fields are promoted, so a.field access is
-// unchanged. New per-session state belongs in a domain group, not a flat
-// field here.
+// turnCounters, turnYield, sessionMeta, terminalState, contextSync),
+// defined in the matching domain files; their fields are promoted, so a.field
+// access is unchanged. New per-session state belongs in a domain group, not a
+// flat field here.
 type Agent struct {
 	Provider llm.LLMProvider
 	Executor *Executor
@@ -102,6 +102,7 @@ type Agent struct {
 	turnYield
 	sessionMeta
 	terminalState
+	contextSync
 }
 
 func NewAgent(provider llm.LLMProvider, executor *Executor, ctxMgr *contextmgr.Manager) *Agent {

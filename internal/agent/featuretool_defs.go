@@ -34,6 +34,7 @@ var (
 	terminalTool       = terminalToolDef()
 	bashPersistentTool = bashPersistentToolDef()
 	searchMeaningTool  = searchMeaningToolDef()
+	hubChatTool        = hubChatToolDef()
 
 	// mcpGatewayTools is the nested-mode MCP set. The constructors state that
 	// every definition here is CONSTANT (no tool counts, server names, or

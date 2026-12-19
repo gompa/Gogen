@@ -65,7 +65,9 @@ func (a *Agent) InvalidateProviderContext() {
 
 // ContextStats is a read-only probe of current context usage.
 // It must not mutate Messages, compact history, or call the provider.
-// Safe to call concurrently with a running turn: the shared state it reads
+// When the window is unresolved it may schedule a throttled background
+// retry of the provider probe (RequestContextSync), never blocking the
+// caller. Safe to call concurrently with a running turn: the shared state
 // (Messages, cached token counts, API usage baseline, project profile) is
 // snapshotted under Agent.statsMu before tokenization, which happens without
 // holding any server lock. Tokenization is slow, so avoid holding
@@ -133,6 +135,17 @@ func (a *Agent) ContextStats(ctx context.Context) TurnContext {
 		// Provider prompt counts already include schemas. Before the first
 		// response or after a reshape the local view contains only messages.
 		snap.SetUsage(snap.Used+contextmgr.EstimateToolTokens(a.llmTools()), "estimate")
+	}
+
+	// A failed restore/turn probe leaves the provisional window on screen
+	// until the next turn. Ask the context-sync component for a throttled
+	// background pass so the badge heals as soon as the endpoint answers; the
+	// component coalesces requests and the manager's epoch guard drops late
+	// results.
+	if a.Context != nil && !snap.LimitResolved && (ctx == nil || ctx.Err() == nil) {
+		if a.Context.RetryDue() {
+			a.RequestContextSync(ContextSyncRetry)
+		}
 	}
 
 	stats := TurnContext{
@@ -290,9 +303,16 @@ func FormatContextBrief(stats TurnContext) string {
 	return line
 }
 
-// AppendContextBrief adds an estimated context usage line when stats are available.
+// AppendContextBrief adds an estimated context usage line when stats are
+// available and the window is resolved. An unresolved window is skipped: the
+// text is written into transcript/response history and would otherwise stay
+// as a permanent "16k provisional" line after validation resolves the badge.
 func AppendContextBrief(ctx context.Context, a *Agent, message string) string {
-	if line := FormatContextBrief(a.ContextStats(ctx)); line != "" {
+	stats := a.ContextStats(ctx)
+	if !stats.Snapshot.LimitResolved {
+		return message
+	}
+	if line := FormatContextBrief(stats); line != "" {
 		return message + "\n" + line
 	}
 	return message

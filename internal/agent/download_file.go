@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -87,9 +88,20 @@ func (e *Executor) DownloadFile(ctx context.Context, rawURL, targetPath string, 
 	// Stream the response body straight into a temp file so a large download
 	// never has to sit on the heap: the buffered doFetch path would hold the
 	// entire body in memory and then copy it into the temp file, roughly
-	// tripling the peak footprint.
-	writer, err := ioutil.NewAtomicWriter(secure, defaultFilePerm)
+	// tripling the peak footprint. When overwrite is false the file is opened
+	// with O_CREATE|O_EXCL: the create-only check is atomic, closing the window
+	// between the Stat above and the publish where another writer could create
+	// the file and then be overwritten (REVIEW_FINDINGS #12).
+	var writer *ioutil.AtomicWriter
+	if overwrite {
+		writer, err = ioutil.NewAtomicWriter(secure, defaultFilePerm)
+	} else {
+		writer, err = ioutil.NewExclusiveWriter(secure, defaultFilePerm)
+	}
 	if err != nil {
+		if errors.Is(err, ioutil.ErrFileExists) {
+			return "", fmt.Errorf("file already exists: %s (pass overwrite=true to replace it)", targetPath)
+		}
 		return "", err
 	}
 	_, finalURL, written, truncated, err := doFetchStream(ctx, fetchRequest{

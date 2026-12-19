@@ -926,3 +926,78 @@ func TestBoardIDSurvivesToolCall(t *testing.T) {
 		}
 	})
 }
+
+// TestBoardIDRejectsPathTraversal pins the fix for REVIEW_FINDINGS #1: the
+// web board_op API forwards a client-controlled id straight into the manager,
+// so an id like "../sessions/victim" resolved outside the board directory and
+// Delete's os.Remove could delete an arbitrary JSON file. Every id-taking
+// operation must reject non-canonical ids at the manager boundary, and the
+// symmetric file must survive.
+func TestBoardIDRejectsPathTraversal(t *testing.T) {
+	base := t.TempDir()
+	boardDir := filepath.Join(base, ".gogen", "board")
+	sessionDir := filepath.Join(base, ".gogen", "sessions")
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A valid JSON file (a session) outside the board that unknown-field
+	// unmarshaling would happily read as a BoardItem.
+	victim := filepath.Join(sessionDir, "victim.json")
+	if err := os.WriteFile(victim, []byte(`{"id":"victim","title":"precious","status":"backlog"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewBoardManager(boardDir, false)
+	if _, err := m.Add("real ticket", "", "", "user"); err != nil {
+		t.Fatal(err)
+	}
+
+	badIDs := []string{
+		"../sessions/victim",
+		"..",
+		".",
+		"/etc/passwd",
+		filepath.Join(sessionDir, "victim"),
+		"sub/1",
+		"1/../1",
+		"",
+		"0",
+		"01",
+		"+1",
+		"1 ",
+		"1\n",
+		"abc",
+	}
+	for _, id := range badIDs {
+		t.Run("reject_"+strconv.Quote(id), func(t *testing.T) {
+			if _, err := m.Delete(id); err == nil {
+				t.Errorf("Delete(%q) should fail", id)
+			}
+			if _, err := m.Show(id); err == nil {
+				t.Errorf("Show(%q) should fail", id)
+			}
+			if _, err := m.Update(id, BoardUpdate{Title: ptr("pwn")}, "user"); err == nil {
+				t.Errorf("Update(%q) should fail", id)
+			}
+			if _, err := m.Done(id, "user"); err == nil {
+				t.Errorf("Done(%q) should fail", id)
+			}
+		})
+	}
+
+	// The out-of-board file is untouched.
+	got, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatalf("victim file was deleted or unreadable: %v", err)
+	}
+	if !strings.Contains(string(got), "precious") {
+		t.Fatalf("victim file was modified: %s", got)
+	}
+
+	// Canonical ids still work.
+	if _, err := m.Show("1"); err != nil {
+		t.Fatalf("valid id #1 should still work: %v", err)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

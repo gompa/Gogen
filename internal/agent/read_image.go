@@ -81,6 +81,15 @@ func handleReadImage(ctx context.Context, a *Agent, args map[string]any) (string
 	if mime == "image/svg+xml" {
 		return "", fmt.Errorf("SVG files are XML text, not raster images; use read_file to view the source instead")
 	}
+	// Reject a decompression bomb from its cheap header before it is ever
+	// fully decoded: a tiny PNG/JPEG can declare enormous dimensions, and
+	// image.Decode would allocate the whole pixel buffer for them
+	// (REVIEW_FINDINGS #5). Doing this before reserving a session image slot
+	// also avoids leaking the slot on rejection.
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && imageDecodeBudgetExceeded(cfg.Width, cfg.Height) {
+		return "", fmt.Errorf("%s is %dx%d pixels, which exceeds the %d-edge / %d-pixel limit for attached images; downscale or crop it before attaching",
+			path, cfg.Width, cfg.Height, imageMaxDecodeEdgePx, imageMaxDecodePixels)
+	}
 
 	sink := ImageSinkFromContext(ctx)
 	if sink == nil {

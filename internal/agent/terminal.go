@@ -31,6 +31,12 @@ type terminalState struct {
 	// is created lazily on first use and closed on session close; reset=true
 	// (or an unexpected shell exit) drops it.
 	pshell *persistentShell
+	// termMax caps live owner-scoped PTY sessions (0 = defaultMaxTerminals).
+	// Bound under termMu, settable before use (tests).
+	termMax int
+	// termJobMax caps concurrently running background terminal sends
+	// (0 = defaultMaxRunningTerminalJobs). Bound under termMu.
+	termJobMax int
 }
 
 // terminalSession is one live owner-scoped PTY session.
@@ -57,9 +63,20 @@ type terminalJob struct {
 	sendMu sync.Mutex
 	result pty.SendResult
 	err    error
+	// reaper is the retention timer that drops this finished send job from the
+	// registry, stored so closeTerminals can stop it. Guarded by termMu
+	// (REVIEW_FINDINGS #7b).
+	reaper *time.Timer
 }
 
 const (
+	// defaultMaxTerminals caps live owner-scoped PTY sessions per session
+	// (REVIEW_FINDINGS #7a). Opening a PTY is a fork + descriptor pair; without
+	// a cap a loop of terminal action=open could exhaust them.
+	defaultMaxTerminals = 8
+	// defaultMaxRunningTerminalJobs caps concurrently running background
+	// terminal-send jobs per session (REVIEW_FINDINGS #7a).
+	defaultMaxRunningTerminalJobs = 16
 	// terminalDefaultSendTimeout is how long terminal action=send waits for
 	// output to settle when the caller does not pass timeout_ms.
 	terminalDefaultSendTimeout = 10 * time.Second
@@ -145,6 +162,14 @@ func (a *Agent) closeTerminals() {
 	a.termJobs = nil
 	shell := a.pshell
 	a.pshell = nil
+	// Stop every retention timer so a closed Agent is not kept reachable by a
+	// pending time.AfterFunc (REVIEW_FINDINGS #7b). Guarded by termMu, the same
+	// lock that arms them.
+	for _, job := range jobs {
+		if job.reaper != nil {
+			job.reaper.Stop()
+		}
+	}
 	a.termMu.Unlock()
 
 	for _, job := range jobs {
@@ -201,19 +226,34 @@ func (a *Agent) openTerminal(name, dir, shell string) (*terminalSession, error) 
 		Started: time.Now(),
 		Session: sess,
 	}
+	termLimit := a.termMax
+	if termLimit <= 0 {
+		termLimit = defaultMaxTerminals
+	}
 	a.termMu.Lock()
 	if a.terms == nil {
 		a.terms = make(map[string]*terminalSession)
 	}
 	a.terms[ts.ID] = ts
+	// Enforce the live-terminal cap under the registry lock. Inserting then
+	// checking (and removing on overflow) keeps two concurrent opens from both
+	// slipping past the cap: the second sees len > cap and closes itself.
+	over := len(a.terms) > termLimit
+	if over {
+		delete(a.terms, ts.ID)
+	}
 	a.termMu.Unlock()
+	if over {
+		_ = sess.Close()
+		return nil, fmt.Errorf("too many open terminals (%d); close one before opening another", termLimit)
+	}
 	return ts, nil
 }
 
 // startTerminalSendBackground runs a terminal send off the turn and registers
 // it as a job so background_job can poll or cancel it. The returned job id is
 // pollable until the session closes.
-func (a *Agent) startTerminalSendBackground(ts *terminalSession, text string, submit bool, timeout time.Duration) string {
+func (a *Agent) startTerminalSendBackground(ts *terminalSession, text string, submit bool, timeout time.Duration) (string, error) {
 	job := &terminalJob{
 		ID:        newTerminalJobID(),
 		SessionID: ts.ID,
@@ -224,6 +264,16 @@ func (a *Agent) startTerminalSendBackground(ts *terminalSession, text string, su
 	a.termMu.Lock()
 	if a.termJobs == nil {
 		a.termJobs = make(map[string]*terminalJob)
+	}
+	// Cap concurrently running terminal-send jobs per session (REVIEW_FINDINGS
+	// #7a): a loop of backgrounded sends must not pile up unbounded goroutines.
+	jobLimit := a.termJobMax
+	if jobLimit <= 0 {
+		jobLimit = defaultMaxRunningTerminalJobs
+	}
+	if countRunningTerminalJobsLocked(a.termJobs) >= jobLimit {
+		a.termMu.Unlock()
+		return "", fmt.Errorf("too many background terminal sends running (%d); wait for or cancel some before starting another", jobLimit)
 	}
 	a.termJobs[job.ID] = job
 	a.termMu.Unlock()
@@ -236,11 +286,43 @@ func (a *Agent) startTerminalSendBackground(ts *terminalSession, text string, su
 		job.sendMu.Unlock()
 		close(job.done)
 		// Keep the finished job pollable for the standard retention window,
-		// then drop it so a long session cannot accumulate stale sends.
-		time.AfterFunc(defaultBackgroundJobRetain, func() { a.removeTerminalJob(job.ID) })
+		// then drop it so a long session cannot accumulate stale sends. The
+		// timer is stored on the job so closeTerminals can stop it
+		// (REVIEW_FINDINGS #7b).
+		a.armTerminalJobReaper(job)
 		a.maybeFireBackgroundIdle()
 	}()
-	return job.ID
+	return job.ID, nil
+}
+
+// countRunningTerminalJobsLocked counts registered terminal-send jobs whose
+// send has not finished (done still open). Caller must hold termMu.
+func countRunningTerminalJobsLocked(jobs map[string]*terminalJob) int {
+	n := 0
+	for _, j := range jobs {
+		select {
+		case <-j.done:
+		default:
+			n++
+		}
+	}
+	return n
+}
+
+// armTerminalJobReaper arms the retention timer that removes a finished
+// terminal-send job, storing it on the job so closeTerminals can stop it. It is
+// a no-op when the job is no longer registered (the session closed or it was
+// already removed), so a timer can never hold a closed Agent alive
+// (REVIEW_FINDINGS #7b).
+func (a *Agent) armTerminalJobReaper(job *terminalJob) {
+	a.termMu.Lock()
+	defer a.termMu.Unlock()
+	if a.termJobs[job.ID] != job || job.reaper != nil {
+		return
+	}
+	job.reaper = time.AfterFunc(defaultBackgroundJobRetain, func() {
+		a.removeTerminalJob(job.ID)
+	})
 }
 
 // terminalJobStatus renders a background terminal send's state.
@@ -309,6 +391,9 @@ func (a *Agent) cancelTerminalJob(jobID string) (string, error) {
 // removeTerminalJob drops a finished terminal job's registration.
 func (a *Agent) removeTerminalJob(id string) {
 	a.termMu.Lock()
+	if job := a.termJobs[id]; job != nil && job.reaper != nil {
+		job.reaper.Stop()
+	}
 	delete(a.termJobs, id)
 	a.termMu.Unlock()
 }
@@ -402,7 +487,10 @@ func handleTerminalSend(ctx context.Context, a *Agent, args map[string]any) (str
 		return "", fmt.Errorf("unknown terminal session %q (use action=list or action=open)", id)
 	}
 	if runInBackground {
-		jobID := a.startTerminalSendBackground(ts, text, submit, timeout)
+		jobID, err := a.startTerminalSendBackground(ts, text, submit, timeout)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprintf("Started background terminal send %s on terminal %s.\nWait for it with background_job (action=wait, job_id: %q), poll with action=status, or cancel with action=cancel.", jobID, id, jobID), nil
 	}
 	res, err := ts.Session.Send(text, submit, timeout)

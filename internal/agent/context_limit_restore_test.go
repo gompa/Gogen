@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -134,5 +135,115 @@ func TestUnresolvedLimitIsNotPersisted(t *testing.T) {
 	}
 	if snap.ContextLimit != 0 {
 		t.Fatalf("persisted ContextLimit = %d, want 0 (unresolved window)", snap.ContextLimit)
+	}
+}
+
+// TestValidatedRestoreLimitIsPersisted pins the restore persistence fix: a
+// snapshot that carried no resolved context window (e.g. persisted while the
+// window was unresolved) gets one from ValidateRestoredModel, and the change
+// marks the session dirty so the next flush writes a full snapshot carrying
+// the resolved ContextLimit. The next restore can then pre-warm the real
+// window instead of starting at the provisional fallback.
+func TestValidatedRestoreLimitIsPersisted(t *testing.T) {
+	srv := nCtxServer(t, 262144)
+	p := llm.NewOpenAIProvider("", "", srv.URL+"/v1", t.TempDir())
+	cm := contextmgr.NewManager(p, contextmgr.Settings{})
+	a := NewAgent(p, NewExecutor(t.TempDir()), cm)
+	store := &stubSessionStore{}
+	a.SessionStore = store
+	a.SetSessionID("sess-restore-persist")
+	a.RestoreSessionLocal(SessionSnapshot{
+		Messages: []llm.Message{{Role: "user", Content: "hi"}},
+		Model:    "m1",
+	}, "sess-restore-persist")
+	if got := a.ResolvedContextLimit(); got != 0 {
+		t.Fatalf("setup: restored limit = %d, want 0 (snapshot had none)", got)
+	}
+
+	a.ValidateRestoredModel(t.Context(), "m1")
+	if got := a.ResolvedContextLimit(); got != 262144 {
+		t.Fatalf("limit after validation = %d, want 262144", got)
+	}
+	// The resolved window must mark the session dirty so the next flush
+	// writes a full snapshot (deltas do not carry contextLimit).
+	a.FlushPending()
+	snap, ok := store.sessions["sess-restore-persist"]
+	if !ok {
+		t.Fatal("session was not persisted")
+	}
+	if snap.ContextLimit != 262144 {
+		t.Fatalf("persisted ContextLimit = %d, want 262144", snap.ContextLimit)
+	}
+}
+
+// registryWindowProvider reports a models.dev-style registry estimate (an
+// unresolved window) so the persistence test can pin the estimate path.
+type registryWindowProvider struct {
+	statsStubProvider
+	limit int
+}
+
+func (p *registryWindowProvider) ContextWindow(context.Context) (int, string, error) {
+	return p.limit, "registry", nil
+}
+
+// TestValidatedRestoreEstimateIsPersisted pins the unconfirmed-estimate warm
+// start: a registry-only window is stored as ContextLimitEstimate (never as a
+// resolved ContextLimit), so the next restore shows the estimate provisionally
+// instead of falling back to 16k while validation runs.
+func TestValidatedRestoreEstimateIsPersisted(t *testing.T) {
+	p := &registryWindowProvider{statsStubProvider: statsStubProvider{}, limit: 1000000}
+	cm := contextmgr.NewManager(p, contextmgr.Settings{})
+	a := NewAgent(p, NewExecutor(t.TempDir()), cm)
+	store := &stubSessionStore{}
+	a.SessionStore = store
+	a.SetSessionID("sess-estimate")
+	a.RestoreSessionLocal(SessionSnapshot{
+		Messages: []llm.Message{{Role: "user", Content: "hi"}},
+		Model:    "test-model",
+	}, "sess-estimate")
+	if got := a.ContextLimitEstimate(); got != 0 {
+		t.Fatalf("setup: estimate = %d, want 0", got)
+	}
+
+	a.ValidateRestoredModel(t.Context(), "")
+	if got := a.ResolvedContextLimit(); got != 0 {
+		t.Fatalf("registry estimate must stay unresolved, got %d", got)
+	}
+	if got := a.ContextLimitEstimate(); got != 1000000 {
+		t.Fatalf("estimate after validation = %d, want 1000000", got)
+	}
+	// The metadata change is persisted on the normal flush path.
+	a.FlushPending()
+	snap, ok := store.sessions["sess-estimate"]
+	if !ok {
+		t.Fatal("session was not persisted")
+	}
+	if snap.ContextLimit != 0 {
+		t.Fatalf("resolved ContextLimit = %d, want 0 for a registry estimate", snap.ContextLimit)
+	}
+	if snap.ContextLimitEstimate != 1000000 {
+		t.Fatalf("persisted ContextLimitEstimate = %d, want 1000000", snap.ContextLimitEstimate)
+	}
+}
+
+// TestValidateRestoredModelNilProviderIsSafe pins the defensive contract of
+// the validation entry point: an agent without a provider (the case its
+// restoredModel guard anticipates) must skip model validation instead of
+// panicking on the provider calls, while a context manager without a provider
+// simply finds nothing to probe.
+func TestValidateRestoredModelNilProviderIsSafe(t *testing.T) {
+	cases := []struct {
+		name string
+		ctx  *contextmgr.Manager
+	}{
+		{name: "no context manager", ctx: nil},
+		{name: "context manager without provider", ctx: contextmgr.NewManager(nil, contextmgr.Settings{})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewAgent(nil, NewExecutor(t.TempDir()), tc.ctx)
+			a.ValidateRestoredModel(t.Context(), "m1")
+		})
 	}
 }

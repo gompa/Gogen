@@ -111,7 +111,7 @@ func (a *Agent) requireModelSelected(ctx context.Context) error {
 		return nil
 	}
 	if a.Context != nil {
-		a.Context.EnsureContextLimit(ctx)
+		a.SyncContextWindow(ctx, ContextSyncTurn)
 	}
 	if a.Provider.ModelName() == "" {
 		// EnsureContextLimit short-circuits once the context limit is
@@ -125,6 +125,9 @@ func (a *Agent) requireModelSelected(ctx context.Context) error {
 			// A model picked by sole-model auto-select comes straight from
 			// the provider's own list, so it is verified by construction.
 			a.setModelUnverified(false)
+			// Resolve the newly selected model's window through the central
+			// component so budgeting/display use it immediately.
+			a.SyncContextWindow(ctx, ContextSyncModel)
 		}
 	}
 	if a.Provider.ModelName() != "" && a.isModelUnverified() {
@@ -289,9 +292,13 @@ func (a *Agent) SelectModel(ctx context.Context, selector string) error {
 	a.setModelUnverified(false)
 	a.setModelOwnerLegacy(false)
 	if a.Context != nil {
-		a.Context.RefreshAfterModelChange(ctx)
+		a.SyncContextWindow(ctx, ContextSyncModel)
 	}
 	a.clearTurnUsage()
+	// Persist the selection now: unlike the mode/thinking setters, a clean
+	// session would otherwise skip the shutdown flush and lose the model
+	// switch on the next restore.
+	a.FlushSession()
 	return nil
 }
 

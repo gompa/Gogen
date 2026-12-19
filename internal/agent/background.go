@@ -124,6 +124,18 @@ func (a *Agent) StartBackgroundCommand(ctx context.Context, command string) (str
 		cancel()
 		return "", fmt.Errorf("session is closing; cannot start a background command")
 	}
+	// Cap concurrently RUNNING shell jobs per session (REVIEW_FINDINGS #7a): the
+	// finished-job cap below bounds retained job records, not live processes.
+	// Rejecting here (before launch) avoids spawning an unbounded number.
+	runLimit := a.bgMaxRunning
+	if runLimit <= 0 {
+		runLimit = defaultMaxRunningBackgroundJobs
+	}
+	if a.countRunningBackgroundJobsLocked() >= runLimit {
+		a.bgMu.Unlock()
+		cancel()
+		return "", fmt.Errorf("too many background commands running (%d); wait for or cancel some before starting another", runLimit)
+	}
 	if a.bgJobs == nil {
 		a.bgJobs = make(map[string]*BackgroundJob)
 	}
@@ -669,6 +681,26 @@ const defaultBackgroundJobRetain = 30 * time.Minute
 // field overrides it (0 = this default).
 const defaultMaxFinishedBackgroundJobs = 32
 
+// defaultMaxRunningBackgroundJobs caps how many background shell commands may
+// run concurrently for one session (REVIEW_FINDINGS #7a). Finished jobs are
+// bounded separately by defaultMaxFinishedBackgroundJobs; this bounds the live
+// processes, descriptors and goroutines a session can hold at once.
+const defaultMaxRunningBackgroundJobs = 16
+
+// countRunningBackgroundJobsLocked counts registered background jobs whose
+// process has not exited yet (done still open). Caller must hold bgMu.
+func (a *Agent) countRunningBackgroundJobsLocked() int {
+	n := 0
+	for _, j := range a.bgJobs {
+		select {
+		case <-j.done:
+		default:
+			n++
+		}
+	}
+	return n
+}
+
 // maxJobNoticeCommandLen caps the command echoed in a job-completion
 // notice: long commands (and any secrets embedded in them) must not be
 // dumped into the transcript.
@@ -863,6 +895,10 @@ type backgroundState struct {
 	// (0 = defaultMaxFinishedBackgroundJobs); when a job finishes over the
 	// cap, the oldest finished jobs are reaped immediately.
 	bgMaxFinished int
+	// bgMaxRunning caps how many background jobs may be RUNNING at once
+	// (0 = defaultMaxRunningBackgroundJobs). Bounds live processes,
+	// descriptors and goroutines, unlike bgMaxFinished which bounds records.
+	bgMaxRunning int
 
 	// sessionImages counts read_image attachments in this session. Atomic:
 	// read_image handlers run concurrently in parallel read-only batches,

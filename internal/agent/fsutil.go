@@ -45,43 +45,70 @@ func isWithinRoot(resolvedPath, resolvedRoot string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (e *Executor) SecurePath(path string) (string, error) {
+// secureBase is the shared boundary-resolution state for SecurePath and
+// SecurePathNoFollow: the trimmed request path, its working-directory-relative
+// absolute path (final component still unresolved), the resolved boundary root
+// and the boundary path as written for diagnostics.
+type secureBase struct {
+	path         string
+	absPath      string
+	resolvedRoot string
+	rootAbs      string
+}
+
+// secureBaseFor applies the boundary rules shared by SecurePath and
+// SecurePathNoFollow: trim/validate the request, determine the boundary root
+// (PathBoundary, e.g. $HOME in global mode, or WorkingDir in project mode) and
+// resolve the requested path relative to the working directory (not the
+// boundary), so relative paths work as expected.
+func (e *Executor) secureBaseFor(path string) (secureBase, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return "", fmt.Errorf("path is required")
+		return secureBase{}, fmt.Errorf("path is required")
 	}
 
-	// Determine the boundary root: PathBoundary (e.g. $HOME in global mode)
-	// or WorkingDir (project mode).
 	root := e.PathBoundary
 	if root == "" {
 		root = e.GetWorkingDir()
 	}
 	rootAbs, err := filepath.Abs(root)
 	if err != nil {
-		return "", err
+		return secureBase{}, err
 	}
 	resolvedRoot, err := evalPath(rootAbs)
 	if err != nil {
-		return "", fmt.Errorf("path boundary: %w", err)
+		return secureBase{}, fmt.Errorf("path boundary: %w", err)
 	}
 
-	// Resolve the requested path relative to the working directory (not the
-	// boundary), so relative paths work as expected.
 	wdAbs, err := filepath.Abs(e.GetWorkingDir())
 	if err != nil {
-		return "", err
+		return secureBase{}, err
 	}
 	absPath, err := resolveExecutorPath(wdAbs, path)
 	if err != nil {
-		return "", err
+		return secureBase{}, err
 	}
-	resolvedPath, err := evalPath(absPath)
+	return secureBase{
+		path:         path,
+		absPath:      absPath,
+		resolvedRoot: resolvedRoot,
+		rootAbs:      rootAbs,
+	}, nil
+}
+
+// SecurePath validates path and resolves it within the executor's boundary
+// (PathBoundary, else the working directory), following symlinks.
+func (e *Executor) SecurePath(path string) (string, error) {
+	b, err := e.secureBaseFor(path)
 	if err != nil {
 		return "", err
 	}
-	if !isWithinRoot(resolvedPath, resolvedRoot) {
-		return "", fmt.Errorf("path %s is outside of allowed boundary %s", path, rootAbs)
+	resolvedPath, err := evalPath(b.absPath)
+	if err != nil {
+		return "", err
+	}
+	if !isWithinRoot(resolvedPath, b.resolvedRoot) {
+		return "", fmt.Errorf("path %s is outside of allowed boundary %s", b.path, b.rootAbs)
 	}
 	return resolvedPath, nil
 }
@@ -92,41 +119,21 @@ func (e *Executor) SecurePath(path string) (string, error) {
 // symlink must unlink the link, not delete the file it points at (which also
 // left the link dangling over a hole).
 func (e *Executor) SecurePathNoFollow(path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return "", fmt.Errorf("path is required")
-	}
-	root := e.PathBoundary
-	if root == "" {
-		root = e.GetWorkingDir()
-	}
-	rootAbs, err := filepath.Abs(root)
+	b, err := e.secureBaseFor(path)
 	if err != nil {
 		return "", err
 	}
-	resolvedRoot, err := evalPath(rootAbs)
-	if err != nil {
-		return "", fmt.Errorf("path boundary: %w", err)
-	}
-	wdAbs, err := filepath.Abs(e.GetWorkingDir())
-	if err != nil {
-		return "", err
-	}
-	absPath, err := resolveExecutorPath(wdAbs, path)
-	if err != nil {
-		return "", err
-	}
-	base := filepath.Base(absPath)
+	base := filepath.Base(b.absPath)
 	if base == "." || base == ".." || base == string(filepath.Separator) {
-		return "", fmt.Errorf("path %s must name a file or entry, not a directory", path)
+		return "", fmt.Errorf("path %s must name a file or entry, not a directory", b.path)
 	}
-	resolvedDir, err := evalPath(filepath.Dir(absPath))
+	resolvedDir, err := evalPath(filepath.Dir(b.absPath))
 	if err != nil {
 		return "", err
 	}
 	candidate := filepath.Join(resolvedDir, base)
-	if !isWithinRoot(candidate, resolvedRoot) {
-		return "", fmt.Errorf("path %s is outside of allowed boundary %s", path, rootAbs)
+	if !isWithinRoot(candidate, b.resolvedRoot) {
+		return "", fmt.Errorf("path %s is outside of allowed boundary %s", b.path, b.rootAbs)
 	}
 	return candidate, nil
 }

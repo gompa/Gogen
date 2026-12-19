@@ -194,13 +194,24 @@ func titleCase(s string) string {
 // lock, so a mid-turn attach never blocks); the provider sync runs outside
 // the lock.
 func (a *Agent) SetThinkingLevel(l ThinkingLevel) {
+	a.setThinkingLevelNoFlush(l)
+	a.FlushSession()
+}
+
+// setThinkingLevelNoFlush sets the thinking level and syncs the provider's
+// reasoning-effort state WITHOUT persisting the session. It exists for agent
+// CONSTRUCTION (a fresh or restored session's seeded level): NewSessionAgent is
+// called before the runtime is registered, so a flush there is a harmful side
+// effect that can write over the session file while a concurrent attach builds
+// its own agent (REVIEW_FINDINGS #10b). The level is persisted by the next
+// normal flush/turn instead.
+func (a *Agent) setThinkingLevelNoFlush(l ThinkingLevel) {
 	a.statsMu.Lock()
 	a.ThinkingLevel = l
 	a.statsMu.Unlock()
 	if a.Provider != nil {
 		a.Provider.SetThinkingLevel(string(l))
 	}
-	a.FlushSession()
 }
 
 // HandleThinkingCommand processes /think commands. The values offered are the

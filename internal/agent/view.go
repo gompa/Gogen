@@ -93,7 +93,7 @@ func (a *Agent) prepareMessages(ctx context.Context, h *llm.StreamHandlers) ([]l
 	if a.Context == nil {
 		view = a.Messages
 	} else {
-		a.Context.EnsureContextLimit(ctx)
+		a.SyncContextWindow(ctx, ContextSyncTurn)
 		// Compact at a user-message boundary. Compacting while a tool
 		// call is still pending can drop that call. A tool result means
 		// the call already finished. Smart compact, when enabled, also

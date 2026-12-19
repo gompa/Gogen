@@ -10,6 +10,7 @@ import (
 
 	"gogen/internal/contextmgr"
 	"gogen/internal/llm"
+	"gogen/internal/session"
 )
 
 // TestApplyAPIBaselineShrunkConversation pins the truncation guard: when
@@ -550,5 +551,23 @@ func TestSelectModelClearsLastTurnUsage(t *testing.T) {
 	stats := a.ContextStats(context.Background())
 	if stats.PromptTokens != 0 || stats.CompletionTokens != 0 {
 		t.Fatalf("expected stale last-turn usage cleared after model switch, got %+v", stats)
+	}
+}
+
+// TestRestoreRestoresSessionUsage pins that the tooltip's Session totals
+// survive a restore instead of resetting to zero.
+func TestRestoreRestoresSessionUsage(t *testing.T) {
+	provider := &statsStubProvider{limit: 1000}
+	ctxMgr := contextmgr.NewManager(provider, contextmgr.Settings{ContextLimit: 1000})
+	a := NewAgent(provider, &Executor{WorkingDir: "."}, ctxMgr)
+	a.RestoreSessionLocal(SessionSnapshot{
+		Messages: []llm.Message{{Role: "user", Content: "hi"}},
+		Usage: session.SessionUsage{
+			TotalPromptTokens: 500, TotalCompletionTokens: 50, TotalCachedTokens: 200, TotalTurns: 3,
+		},
+	}, "usage-sess")
+	got := a.SnapshotUsageAccum()
+	if got.TotalPromptTokens != 500 || got.TotalCompletionTokens != 50 || got.TotalCachedTokens != 200 || got.TotalTurns != 3 {
+		t.Fatalf("restored usage = %+v, want 500/50/200/3", got)
 	}
 }

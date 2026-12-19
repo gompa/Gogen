@@ -78,8 +78,9 @@ type featureTool struct {
 // allowlist) — so they cannot drift apart: adding a feature tool means
 // adding one entry here.
 //
-// The result is ordered (board, subagent cascade, skill) so the
-// model-facing definition list is deterministic. MCP shadowing is applied
+// The result is ordered (board, subagent cascade, skill, terminal,
+// search_meaning, the nested MCP gateway, hub_chat) so the model-facing
+// definition list is deterministic. MCP shadowing is applied
 // by the callers: a registry tool with the same name wins everywhere
 // (explicit user configuration), in both the definition list and
 // execution.
@@ -142,6 +143,13 @@ func (a *Agent) featureTools() []featureTool {
 		// The definitions are constant, so the request prefix stays
 		// byte-stable across turns and sessions.
 		out = append(out, mcpGatewayTools...)
+	}
+	if a.HubChat() != nil {
+		// Hub chat: the homebase chat room, reachable only through the link a
+		// host with a concentrator tunnel installs (TUI/CLI installs none, so
+		// the tool does not exist there). Act mode only — send posts a message
+		// out of this machine.
+		out = append(out, featureTool{Name: "hub_chat", Definition: hubChatTool, Handler: handleHubChat})
 	}
 	return out
 }

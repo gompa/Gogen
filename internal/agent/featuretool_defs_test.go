@@ -40,6 +40,7 @@ func TestFeatureToolDefsArePrecomputed(t *testing.T) {
 		{name: "terminal", frozen: terminalTool, fresh: terminalToolDef()},
 		{name: "bash_persistent", frozen: bashPersistentTool, fresh: bashPersistentToolDef()},
 		{name: "search_meaning", frozen: searchMeaningTool, fresh: searchMeaningToolDef()},
+		{name: "hub_chat", frozen: hubChatTool, fresh: hubChatToolDef()},
 		{name: "subagent continuable", frozen: precomputedSubagentToolDef(true, 4), fresh: subagentToolDef(true, 4)},
 		{name: "subagent foreground", frozen: precomputedSubagentToolDef(false, 4), fresh: subagentToolDef(false, 4)},
 	}

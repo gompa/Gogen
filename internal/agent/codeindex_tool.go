@@ -108,6 +108,10 @@ func (a *Agent) ensureCodeIndex() *codeindex.Index {
 	if a.codeIndex.CompareAndSwap(nil, ix) {
 		return ix
 	}
+	// Lost the race: another caller installed an index first. Close ours so its
+	// progress goroutine and watch do not leak (REVIEW_FINDINGS #6b), and
+	// return the winning index.
+	ix.Close()
 	return a.codeIndex.Load()
 }
 

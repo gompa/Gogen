@@ -50,7 +50,30 @@ const (
 	// still over budget.
 	imageLadderEdge    = 1024
 	imageLadderQuality = 70
+	// imageMaxDecodeEdgePx / imageMaxDecodePixels bound the dimensions of an
+	// image we are willing to fully DECODE. image.DecodeConfig only reads the
+	// header, so a tiny compressed file can declare enormous width/height; a
+	// full image.Decode then allocates the entire pixel buffer for those
+	// dimensions before any downscale runs — a "decompression bomb"
+	// (REVIEW_FINDINGS #5). These ceilings are far above any legitimate photo
+	// (a 50 MP image is ~200 MB as RGBA) and far below what would exhaust
+	// memory, so a bomb is rejected from its cheap header alone.
+	imageMaxDecodeEdgePx = 12000
+	imageMaxDecodePixels = 50_000_000
 )
+
+// imageDecodeBudgetExceeded reports whether declared image dimensions are too
+// large to decode safely. Non-positive dimensions are rejected too: they are
+// malformed and would otherwise slip past the checks.
+func imageDecodeBudgetExceeded(w, h int) bool {
+	if w <= 0 || h <= 0 {
+		return true
+	}
+	if w > imageMaxDecodeEdgePx || h > imageMaxDecodeEdgePx {
+		return true
+	}
+	return int64(w)*int64(h) > imageMaxDecodePixels
+}
 
 // imageMaxEdge returns the configured long-edge pixel budget (0 = leave every
 // image untouched). GOGEN_IMAGE_MAX_EDGE overrides the default; 0/off disables
@@ -74,37 +97,56 @@ func imageMaxEdge() int {
 // session stops re-uploading the original bytes on every round. Images already
 // within budget are returned unchanged (no decode cost beyond the header), as
 // are formats the stdlib cannot re-encode and anything that would grow.
+//
+// This wrapper keeps the historic single-return shape for callers that only
+// ever pass valid images. A decompression bomb is returned unchanged here (it
+// is never decoded, so no large allocation happens); callers that must REJECT
+// such an image use normalizeImageChecked and drop or error on keep=false.
 func normalizeImage(img llm.ImageInput) llm.ImageInput {
+	out, _ := normalizeImageChecked(img)
+	return out
+}
+
+// normalizeImageChecked is normalizeImage plus a keep verdict. keep=false means
+// the image's declared dimensions exceed the safe decode budget (a
+// decompression bomb): it is never decoded and must be rejected by the caller
+// rather than attached (REVIEW_FINDINGS #5).
+func normalizeImageChecked(img llm.ImageInput) (out llm.ImageInput, keep bool) {
 	maxEdge := imageMaxEdge()
 	if maxEdge <= 0 || img.DataURL == "" {
-		return img
+		return img, true
 	}
 	mime, data, ok := splitImageDataURL(img.DataURL)
 	if !ok || data == nil {
-		return img
+		return img, true
 	}
 	switch mime {
 	case "image/png", "image/jpeg":
 	default:
-		return img
+		return img, true
 	}
 
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return img
+		return img, true
+	}
+	// Reject a bomb from its header alone: do NOT call image.Decode below, or
+	// the declared dimensions would allocate the whole pixel buffer.
+	if imageDecodeBudgetExceeded(cfg.Width, cfg.Height) {
+		return img, false
 	}
 	longEdge := max(cfg.Width, cfg.Height)
 	if longEdge <= maxEdge && len(data) <= imageKeepBelowBytes {
-		return img
+		return img, true
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return img
+		return img, true
 	}
 	if out, ok := reencodeJPEG(src, maxEdge, imageJPEGQuality); ok && len(out) < len(data) {
 		img.DataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(out)
-		return img
+		return img, true
 	}
 	// First encode did not beat the original (or was still over budget):
 	// try one more aggressive rung before giving up on the original bytes.
@@ -113,24 +155,35 @@ func normalizeImage(img llm.ImageInput) llm.ImageInput {
 			img.DataURL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(out)
 		}
 	}
-	return img
+	return img, true
 }
 
 // normalizeImages applies normalizeImage to every image of a user message.
-// Returns the input slice untouched when nothing changed.
+// Images whose declared dimensions exceed the safe decode budget (a
+// decompression bomb) are DROPPED rather than passed through to the provider,
+// which would then be asked to decode them (REVIEW_FINDINGS #5). Returns the
+// input slice untouched when there is nothing to change.
 func normalizeImages(images []llm.ImageInput) []llm.ImageInput {
-	for i, img := range images {
-		normalized := normalizeImage(img)
-		if normalized.DataURL != img.DataURL {
-			out := append([]llm.ImageInput(nil), images...)
-			out[i] = normalized
-			for j := i + 1; j < len(images); j++ {
-				out[j] = normalizeImage(images[j])
-			}
-			return out
+	changed := false
+	for _, img := range images {
+		out, keep := normalizeImageChecked(img)
+		if !keep || out.DataURL != img.DataURL {
+			changed = true
+			break
 		}
 	}
-	return images
+	if !changed {
+		return images
+	}
+	out := make([]llm.ImageInput, 0, len(images))
+	for _, img := range images {
+		normalized, keep := normalizeImageChecked(img)
+		if !keep {
+			continue
+		}
+		out = append(out, normalized)
+	}
+	return out
 }
 
 // reencodeJPEG scales src to fit maxEdge on its long edge and encodes it as

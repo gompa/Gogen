@@ -113,6 +113,11 @@ type SessionAgentOptions struct {
 	// SubagentSpawner runs nested sessions (nil when unavailable; the
 	// subagent tool additionally requires the feature flag).
 	SubagentSpawner SubagentSpawner
+	// HubChat links the session to the homebase hub chat room (nil when the
+	// host has no concentrator tunnel — the web server installs one on every
+	// session). The hub_chat tool is exposed only while a link is installed,
+	// so a nil option leaves the tool out of the registry entirely.
+	HubChat HubChat
 }
 
 // NewSessionAgent creates a fresh session agent: a new context manager over
@@ -167,6 +172,7 @@ func NewSessionAgent(opts SessionAgentOptions, snap *SessionSnapshot, id string)
 	a.SetBoardManager(opts.BoardManager)
 	a.SetSkillsManager(opts.SkillsManager)
 	a.SetSubagentSpawner(opts.SubagentSpawner)
+	a.SetHubChat(opts.HubChat)
 	if snap != nil {
 		a.RestoreSession(*snap, id)
 		// D1: model is per-session — a resumed session keeps its saved model
@@ -187,14 +193,19 @@ func NewSessionAgent(opts SessionAgentOptions, snap *SessionSnapshot, id string)
 		// the next flush with restored content).
 		if snap.ThinkingLevel == "" {
 			if level := NormalizeThinkingLevel(string(opts.ThinkingLevel)); level != "" {
-				a.SetThinkingLevel(level)
+				// No flush during construction: the runtime is not registered
+				// yet, and a flush here writes over the session file even for a
+				// concurrent attach building its own agent (REVIEW_FINDINGS #10b).
+				a.setThinkingLevelNoFlush(level)
 			}
 		}
 	} else {
 		// Fresh session: seed the workspace default thinking level so a
 		// new pane's first turn does not start at the "off" default.
 		if level := NormalizeThinkingLevel(string(opts.ThinkingLevel)); level != "" {
-			a.SetThinkingLevel(level)
+			// No flush here either (see above): an empty fresh session would not
+			// be written anyway, and the first real flush persists the level.
+			a.setThinkingLevelNoFlush(level)
 		}
 	}
 	return a

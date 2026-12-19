@@ -209,6 +209,11 @@ func (e *Executor) launchInterpreterBackground(ctx context.Context, command stri
 	var runErr error
 	go func() {
 		runErr = runner.Run(ctx, prog)
+		// Close the write end of the stdin pipe once the interpreter exits so a
+		// caller holding pw gets EPIPE instead of blocking forever in Write, and
+		// the pipe's resources are released. Coordinated with wait via done,
+		// which closes after this.
+		_ = pw.Close()
 		close(done)
 	}()
 	wait := func() error {

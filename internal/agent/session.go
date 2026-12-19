@@ -104,7 +104,12 @@ func (a *Agent) RestoreSessionLocal(snap SessionSnapshot, newSessionID string) {
 	// emergency compaction / condensation on the restored history).
 	a.resetCompactionState()
 	a.statsMu.Lock()
-	a.UsageAccum = UsageAccumulator{}
+	a.UsageAccum = UsageAccumulator{
+		TotalPromptTokens:     snap.Usage.TotalPromptTokens,
+		TotalCompletionTokens: snap.Usage.TotalCompletionTokens,
+		TotalCachedTokens:     snap.Usage.TotalCachedTokens,
+		TotalTurns:            snap.Usage.TotalTurns,
+	}
 	a.statsMu.Unlock()
 	// Reset save tracking — next doPersist will write a full snapshot that
 	// merges any existing delta file from a previous process lifetime.
@@ -137,6 +142,17 @@ func (a *Agent) RestoreSessionLocal(snap SessionSnapshot, newSessionID string) {
 	if a.Provider != nil {
 		a.Provider.SetThinkingLevel(string(a.ThinkingLevel))
 	}
+	// Pre-warm the context limit from the snapshot so the first ContextStats
+	// call after restore sees the correct max context size immediately,
+	// without waiting for the async ValidateRestoredModel refresh. Runs
+	// before the metadata seed below so lastMeta records the actual restored
+	// limit (including a workspace manual pin overriding the snapshot).
+	if a.Context != nil {
+		a.Context.RestoreLimit(snap.ContextLimit)
+		if snap.ContextLimit <= 0 {
+			a.Context.RestoreEstimate(snap.ContextLimitEstimate)
+		}
+	}
 	// Seed the metadata fingerprint from the restored snapshot so the first
 	// post-restore save compares against what was actually restored (the
 	// save is a full one regardless — resetSaveTracking above — but this
@@ -161,14 +177,18 @@ func (a *Agent) RestoreSessionLocal(snap SessionSnapshot, newSessionID string) {
 		seedThinking = string(l)
 	}
 	a.lastMeta = persistMeta{
-		label:         snap.Label,
-		mode:          seedMode,
-		model:         snap.Model,
-		modelProvider: snap.ModelProvider,
-		thinking:      seedThinking,
-		oneshot:       snap.Oneshot,
-		profile:       snap.ProjectProfile,
-		todos:         todoSnapshot(a.TodoManager),
+		label:           snap.Label,
+		labelRenamed:    snap.LabelRenamed,
+		mode:            seedMode,
+		model:           snap.Model,
+		modelProvider:   snap.ModelProvider,
+		thinking:        seedThinking,
+		oneshot:         snap.Oneshot,
+		profile:         snap.ProjectProfile,
+		todos:           todoSnapshot(a.TodoManager),
+		contextLimit:    a.ResolvedContextLimit(),
+		contextEstimate: a.ContextLimitEstimate(),
+		parentID:        snap.ParentID,
 	}
 	a.persistMu.Unlock()
 	if snap.Model != "" {
@@ -193,13 +213,6 @@ func (a *Agent) RestoreSessionLocal(snap SessionSnapshot, newSessionID string) {
 		a.setModelOwnerLegacy(snap.ModelProvider == "")
 	}
 
-	// Pre-warm the context limit from the snapshot so the first ContextStats
-	// call after restore sees the correct max context size immediately,
-	// without waiting for the async ValidateRestoredModel refresh.
-	if a.Context != nil {
-		a.Context.RestoreLimit(snap.ContextLimit)
-	}
-
 	a.compareViewOnRestore(prevSessionID, newSessionID)
 }
 
@@ -208,15 +221,32 @@ func (a *Agent) RestoreSessionLocal(snap SessionSnapshot, newSessionID string) {
 // Bounded so a hung provider cannot run ListModels + ModelContextLimit
 // back-to-back for an unbounded wall time.
 func (a *Agent) ValidateRestoredModel(ctx context.Context, model string) {
-	ctx, cancel := context.WithTimeout(ctx, validateModelTimeout)
-	defer cancel()
+	// Capture the route the restored window belongs to before validation
+	// may clear or auto-select a different model. Only an unchanged model
+	// may keep its restored window visible while the probe runs; a model
+	// switch must drop it immediately.
+	restoredModel := ""
+	beforeRef := llm.ModelRef{}
+	if a.Provider != nil {
+		restoredModel = a.Provider.ModelName()
+		beforeRef = a.CurrentModelRef()
+	}
+	beforeLimit := a.ResolvedContextLimit()
+	beforeEstimate := a.ContextLimitEstimate()
+	externalSelection := false
 
 	// Validate the restored model FIRST: it may no longer exist, in which
 	// case it is cleared and the provider's sole model may be auto-selected
 	// in its place. The context-limit refresh below must resolve for that
 	// effective model, not the stale one.
-	if model != "" {
-		models, err := a.Provider.ListModels(ctx)
+	if model != "" && a.Provider != nil {
+		// Dedicated timeout for the catalog validation: a slow ListModels
+		// must not consume the probe budget below (the refresh gets its own
+		// validateModelTimeout, so the restored window can always be
+		// re-probed even when listing the catalog took most of its budget).
+		listCtx, cancelList := context.WithTimeout(ctx, validateModelTimeout)
+		models, err := a.Provider.ListModels(listCtx)
+		cancelList()
 		if err != nil {
 			// Cannot verify the restored model right now (endpoint down,
 			// timeout). Fail open — keep the model — but leave it marked
@@ -240,17 +270,27 @@ func (a *Agent) ValidateRestoredModel(ctx context.Context, model string) {
 			}
 			if found {
 				// The restored model is still served by this provider.
-				a.setModelUnverified(false)
-				a.adoptLegacyModelOwner(model, owner)
+				// Skip state updates when a concurrent /models selection
+				// already moved the session to a different model.
+				if a.Provider.ModelName() != restoredModel && a.Provider.ModelName() != "" {
+					externalSelection = true
+				} else {
+					a.setModelUnverified(false)
+					a.adoptLegacyModelOwner(model, owner)
+				}
 			} else {
 				// The restored model no longer exists at the provider.
 				// Clear it — unless a concurrent /models selection
 				// replaced it in the meantime.
 				if a.Provider.ModelName() == model {
 					_ = a.Provider.SetModel("")
+				} else if a.Provider.ModelName() != restoredModel && a.Provider.ModelName() != "" {
+					externalSelection = true
 				}
-				a.setModelUnverified(false)
-				a.setModelOwnerLegacy(false)
+				if !externalSelection {
+					a.setModelUnverified(false)
+					a.setModelOwnerLegacy(false)
+				}
 			}
 		}
 	}
@@ -264,15 +304,35 @@ func (a *Agent) ValidateRestoredModel(ctx context.Context, model string) {
 	// session, which kept the context bar at the fallback while /models
 	// already resolved the real window. The probe also performs sole-model
 	// auto-select, so a single-model provider still gets its model chosen.
-	if a.Context != nil {
-		a.Context.RefreshAfterModelChange(ctx)
+	if a.Context != nil && !externalSelection {
+		refreshCtx, cancelRefresh := context.WithTimeout(ctx, validateModelTimeout)
+		reason := ContextSyncModel
+		if restoredModel != "" && a.Provider != nil && a.Provider.ModelName() == restoredModel {
+			// Same model: keep the persisted window visible while the probe
+			// runs (no provisional 16k flash during validation); the
+			// manager clears it if the probe cannot resolve a window.
+			reason = ContextSyncRestore
+		}
+		a.SyncContextWindow(refreshCtx, reason)
+		cancelRefresh()
+	}
+	// Persist any model/route/window change validation produced so the next
+	// restore comes back with the real state (the resolved window, the
+	// estimate, or a cleared/auto-selected model) instead of re-deriving it
+	// from a stale snapshot. Recency is preserved by markMetadataChange.
+	if externalSelection {
+		// A concurrent /models selection owns the model and its persistence;
+		// validation did not change anything and must not touch the session.
+		return
+	}
+	modelChanged := a.Provider != nil && a.CurrentModelRef() != beforeRef
+	if modelChanged || a.ResolvedContextLimit() != beforeLimit || a.ContextLimitEstimate() != beforeEstimate {
+		a.markMetadataChange()
 	}
 	// Let hosts refresh their UI: the restored model may have been cleared
 	// or replaced by sole-model auto-select. Read under onModelChangedMu so
 	// an overlapping ValidateRestoredModelAsync install cannot race it.
-	if h := a.modelChangedHook(); h != nil {
-		h()
-	}
+	a.notifyContextChanged()
 }
 
 // modelChangedHook returns the installed OnModelChanged callback under
@@ -378,6 +438,17 @@ func (a *Agent) SessionLabelSnapshot() string {
 	return l
 }
 
+// SessionLabelRenamed reports whether SessionLabel was set deliberately
+// (RenameSession / the session_rename tool) rather than derived from the
+// first user message. A derived label IS conversation text, so a host that
+// shares the label outside the machine — the concentrator control stream —
+// uses this to send the label only when a human chose it. Thread-safe.
+func (a *Agent) SessionLabelRenamed() bool {
+	a.statsMu.RLock()
+	defer a.statsMu.RUnlock()
+	return a.labelRenamed
+}
+
 // SetSessionOneshot publishes the single-prompt (-p) session marker under
 // statsMu: doPersist reads SessionOneshot under the same lock (shutdown and
 // eviction flush paths run without the turn lock), so hosts must write it
@@ -426,6 +497,12 @@ func (a *Agent) FlushSession() {
 	if a.SessionStore == nil || a.SessionID == "" {
 		return
 	}
+	// A user/turn-boundary flush IS an interaction: let it update the
+	// session's recency timestamp instead of restoring the timestamp a
+	// background validation marked earlier.
+	a.persistMu.Lock()
+	a.preserveUpdated, a.preserveUpdatedAt, a.preserveUpdatedID, a.preserveUpdatedDir = false, time.Time{}, "", ""
+	a.persistMu.Unlock()
 	a.doPersist(true)
 }
 
@@ -445,6 +522,42 @@ func (a *Agent) FlushPending() {
 		return
 	}
 	a.doPersist(true)
+}
+
+// sessionUpdatedAtStore is the optional store capability that reports and
+// restores a session's index timestamp. The agent uses it to persist a
+// background metadata change (validated model/context window) without
+// counting it as user interaction in the saved-session recency ordering.
+type sessionUpdatedAtStore interface {
+	UpdatedAt(workingDir, id string) time.Time
+	SetUpdatedAt(workingDir, id string, updated time.Time) error
+}
+
+// markMetadataChange records a background metadata change (validation
+// resolving a window, clearing/auto-selecting a model) for the next full save
+// and remembers the session's earned Updated timestamp so that save can
+// restore it via the optional store capability. The write itself happens on
+// the normal flush/turn path, not inside the background validation goroutine.
+// A session with no messages is left to its first real save, so an empty
+// fresh session is not created by a background probe.
+func (a *Agent) markMetadataChange() {
+	if a.SessionStore == nil || a.SessionID == "" || a.MessageCount() == 0 {
+		return
+	}
+	wd := a.WorkingDirSnapshot()
+	a.persistMu.Lock()
+	if !a.preserveUpdated {
+		if st, ok := a.SessionStore.(sessionUpdatedAtStore); ok {
+			if old := st.UpdatedAt(wd, a.SessionID); !old.IsZero() {
+				a.preserveUpdated = true
+				a.preserveUpdatedAt = old
+				a.preserveUpdatedID = a.SessionID
+				a.preserveUpdatedDir = wd
+			}
+		}
+	}
+	a.persistMu.Unlock()
+	a.sessionDirty.Store(true)
 }
 
 // doPersist is the actual write — called by persistSession/flushSession.
@@ -494,6 +607,7 @@ func (a *Agent) doPersist(skipTokenCounts bool) {
 	subagentStatus, subagentSummary := a.SubagentOutcome()
 	st.meta = persistMeta{
 		label:           st.label,
+		labelRenamed:    st.labelRenamed,
 		mode:            st.mode,
 		model:           st.model,
 		modelProvider:   st.modelProvider,
@@ -501,6 +615,9 @@ func (a *Agent) doPersist(skipTokenCounts bool) {
 		oneshot:         st.oneshot,
 		profile:         st.profile,
 		todos:           todoSnapshot(a.TodoManager),
+		contextLimit:    a.ResolvedContextLimit(),
+		contextEstimate: a.ContextLimitEstimate(),
+		parentID:        a.ParentID(),
 		subagentStatus:  subagentStatus,
 		subagentSummary: subagentSummary,
 	}
@@ -561,6 +678,19 @@ func (a *Agent) doPersist(skipTokenCounts bool) {
 	}
 	a.lastPersistErr = nil
 	a.lastPersistTime = time.Now()
+	// A background metadata change (session validation) must not move the
+	// session up the saved-session recency list; restore the timestamp
+	// captured when it was marked, but only for the same session/directory.
+	if a.preserveUpdated {
+		if st, ok := a.SessionStore.(sessionUpdatedAtStore); ok &&
+			a.preserveUpdatedID == a.SessionID && a.preserveUpdatedDir == a.WorkingDirSnapshot() {
+			_ = st.SetUpdatedAt(a.preserveUpdatedDir, a.preserveUpdatedID, a.preserveUpdatedAt)
+		}
+		a.preserveUpdated = false
+		a.preserveUpdatedAt = time.Time{}
+		a.preserveUpdatedID = ""
+		a.preserveUpdatedDir = ""
+	}
 }
 
 // persistState is the data doPersist captured under statsMu before
@@ -610,6 +740,18 @@ func (a *Agent) capturePersistState() persistState {
 	}
 }
 
+// persistedSessionUsage converts the in-memory lifetime counters into the
+// persisted session-usage struct (a copy taken under statsMu).
+func (a *Agent) persistedSessionUsage() session.SessionUsage {
+	u := a.SnapshotUsageAccum()
+	return session.SessionUsage{
+		TotalPromptTokens:     u.TotalPromptTokens,
+		TotalCompletionTokens: u.TotalCompletionTokens,
+		TotalCachedTokens:     u.TotalCachedTokens,
+		TotalTurns:            u.TotalTurns,
+	}
+}
+
 // persistFullSnapshot writes a complete session snapshot, reusing the
 // in-memory token counts when they cover the conversation (or tokenizing and
 // backfilling the cache otherwise), then advances the incremental-save
@@ -631,11 +773,14 @@ func (a *Agent) persistFullSnapshot(st persistState, count int, skipTokenCounts 
 		Messages:       st.msgs,
 		// Persist only a genuinely resolved window: an unresolved display
 		// fallback must not be saved, or the next restore pre-warms the
-		// guess as a resolved value.
-		ContextLimit:    a.ResolvedContextLimit(),
-		ParentID:        a.ParentID(),
-		SubagentStatus:  subagentStatus,
-		SubagentSummary: subagentSummary,
+		// guess as a resolved value. The estimate is a separate, explicitly
+		// provisional warm start.
+		ContextLimit:         a.ResolvedContextLimit(),
+		ContextLimitEstimate: a.ContextLimitEstimate(),
+		Usage:                a.persistedSessionUsage(),
+		ParentID:             a.ParentID(),
+		SubagentStatus:       subagentStatus,
+		SubagentSummary:      subagentSummary,
 	}
 	if len(st.tokenCounts) == len(st.msgs) {
 		snap.TokenCounts = st.tokenCounts
@@ -748,6 +893,7 @@ func (a *Agent) persistDeltaSnapshot(st persistState, count int, skipTokenCounts
 		Label:       st.label,
 		Messages:    newMsgs,
 		TokenCounts: newCounts,
+		Usage:       a.persistedSessionUsage(),
 	}
 	if err := a.SessionStore.AppendMessages(a.SessionID, deltaSnap, count); err != nil {
 		log.Printf("session delta save failed (id=%s): %v", a.SessionID, err)
@@ -962,9 +1108,10 @@ const persistMinInterval = 5 * time.Second
 // ignore). Comparing the current values against the last full save detects
 // changes that must force a full save — see lastMeta.
 type persistMeta struct {
-	label string
-	mode  string
-	model string
+	label        string
+	labelRenamed bool
+	mode         string
+	model        string
 	// modelProvider is the provider profile owning model; changes to it
 	// force a full save like changes to model.
 	modelProvider string
@@ -972,6 +1119,16 @@ type persistMeta struct {
 	oneshot       bool
 	profile       string
 	todos         *TodoList
+	// contextLimit is the resolved window persisted on the full snapshot.
+	// Deltas do not carry it, so a limit that resolves after the last full
+	// save must force a new full save to reach the session file.
+	contextLimit int
+	// contextEstimate is the best-known unconfirmed window persisted
+	// alongside a resolved limit (0 when none). A change to it must also
+	// force a full save so the next restore pre-warms the estimate.
+	contextEstimate int
+	// parentID is persisted on the full snapshot only; changes force one.
+	parentID string
 	// subagentStatus/subagentSummary mirror the recorded subagent outcome:
 	// writing it right after a turn's full save must force ANOTHER full
 	// save (deltas do not carry the outcome to the index).
@@ -1055,6 +1212,14 @@ type sessionPersist struct {
 	// profile/todo changes would otherwise be silently lost if the process
 	// quit (or crashed) before the next full save.
 	lastMeta persistMeta
+	// preserveUpdated* remember the session's pre-change index timestamp for
+	// a background metadata-only save (validation), so the next doPersist can
+	// restore it and keep saved-session recency untouched. Guarded by
+	// persistMu.
+	preserveUpdated    bool
+	preserveUpdatedAt  time.Time
+	preserveUpdatedID  string
+	preserveUpdatedDir string
 }
 
 // sessionMeta groups the small session-identity flags guarded by statsMu

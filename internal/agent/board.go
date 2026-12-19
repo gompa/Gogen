@@ -240,6 +240,44 @@ func boardDirFor(workingDir string, globalMode bool) string {
 func (m *BoardManager) indexPath() string         { return filepath.Join(m.dir, "index.json") }
 func (m *BoardManager) itemPath(id string) string { return filepath.Join(m.dir, id+".json") }
 
+// validItemID reports whether id is a canonical positive decimal ticket id:
+// exactly the form Add mints ("%d" of a positive NextID). Board ids are
+// written as "<id>.json" inside the board directory, so rejecting everything
+// else — separators, "..", absolute paths, signs, leading zeros, non-digits —
+// is what keeps itemPath confined to the board directory. Without this an id
+// like "../sessions/victim" resolves outside the board and Delete's os.Remove
+// would delete an arbitrary JSON file (a session, etc.). See REVIEW_FINDINGS #1.
+//
+// Canonical means no leading zero except for a lone "0", which is itself
+// rejected: real ids start at 1, so "0", "01", "+1", "1 " and "1\n" are all
+// invalid.
+func validItemID(id string) bool {
+	if id == "" || len(id) > 19 { // 19 digits fits a positive int64
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	if len(id) > 1 && id[0] == '0' {
+		return false
+	}
+	n, err := strconv.Atoi(id)
+	return err == nil && n > 0
+}
+
+// validateItemID returns a user-facing error for a malformed ticket id. It is
+// the manager-boundary guard for every id-taking operation: the numeric board
+// tool already passes strconv.Itoa, but the web board_op API forwards a
+// client-controlled string straight in.
+func validateItemID(id string) error {
+	if !validItemID(id) {
+		return fmt.Errorf("invalid board item id %q: expected a positive integer", id)
+	}
+	return nil
+}
+
 // boardLockFile is the advisory cross-process lock file of a board
 // directory. It sits beside index.json and is never one of the store files
 // (internal/filelock: a lock on a renamed-away inode protects nothing), and
@@ -323,6 +361,11 @@ func (m *BoardManager) rebuildIndexLocked() error {
 			continue
 		}
 		id := strings.TrimSuffix(e.Name(), ".json")
+		// Only canonical numeric ids are tickets; ignore any stray .json file
+		// (e.g. a manually dropped file) so it never enters the index/order.
+		if !validItemID(id) {
+			continue
+		}
 		data, err := os.ReadFile(m.itemPath(id))
 		if err != nil {
 			continue
@@ -368,6 +411,9 @@ func (m *BoardManager) saveIndexLocked() error {
 }
 
 func (m *BoardManager) loadItemLocked(id string) (*BoardItem, error) {
+	if err := validateItemID(id); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(m.itemPath(id))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -379,12 +425,20 @@ func (m *BoardManager) loadItemLocked(id string) (*BoardItem, error) {
 	if err := json.Unmarshal(data, &item); err != nil {
 		return nil, fmt.Errorf("board item #%s is corrupt: %v", id, err)
 	}
+	// The file name is authoritative: a ticket whose stored ID disagrees with
+	// the requested one must not be edited or deleted under the wrong id.
+	if item.ID != id {
+		return nil, fmt.Errorf("board item #%s is corrupt: stored id %q does not match", id, item.ID)
+	}
 	return &item, nil
 }
 
 // saveItemLocked rewrites one board item; see saveIndexLocked for the
 // fsync-free wear rationale. Caller must hold m.mu.
 func (m *BoardManager) saveItemLocked(item *BoardItem) error {
+	if err := validateItemID(item.ID); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(item, "", "  ")
 	if err != nil {
 		return err
@@ -985,6 +1039,9 @@ func (m *BoardManager) Done(id, by string) (string, error) {
 // claimed/in-progress card is allowed — the user is the boss; a subagent
 // mid-work on the card simply gets "item not found" on its next operation.
 func (m *BoardManager) Delete(id string) (string, error) {
+	if err := validateItemID(id); err != nil {
+		return "", err
+	}
 	release, err := m.beginMutation()
 	if err != nil {
 		return "", err

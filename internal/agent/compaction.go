@@ -376,7 +376,7 @@ func (a *Agent) CompactHistory(ctx context.Context) error {
 		return fmt.Errorf("context management is not configured")
 	}
 	// /compact can be the first request after a restore or endpoint change.
-	a.Context.EnsureContextLimit(ctx)
+	a.SyncContextWindow(ctx, ContextSyncTurn)
 	if len(a.Messages) <= a.Context.CompactKeepRecentMessages()+1 {
 		return fmt.Errorf("not enough history to compact (%d messages)", len(a.Messages))
 	}
