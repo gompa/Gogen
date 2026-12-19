@@ -63,8 +63,8 @@ func ParseWeekdays(v string) ([]int, error) {
 		if part == "" {
 			continue
 		}
-		var d int
-		if _, err := fmt.Sscanf(part, "%d", &d); err != nil || d < 0 || d > 6 {
+		d, err := strconv.Atoi(part)
+		if err != nil || d < 0 || d > 6 {
 			return nil, fmt.Errorf("weekday %q out of range (0 = Sunday … 6 = Saturday)", part)
 		}
 		seen[d] = true

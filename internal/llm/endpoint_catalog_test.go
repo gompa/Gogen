@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -272,5 +273,78 @@ func TestEndpointCatalogEvictionIgnoresCoarseClock(t *testing.T) {
 	}
 	if !keptNew {
 		t.Fatal("the entry being inserted must stay cached")
+	}
+}
+
+// TestEndpointCatalogHardCapWithInflightFetches pins the hard admission policy:
+// when every existing entry has a fetch in flight, an over-cap insert must
+// still evict one entry instead of silently exceeding the cap (REVIEW_FINDINGS
+// additional issues).
+func TestEndpointCatalogHardCapWithInflightFetches(t *testing.T) {
+	cat := NewEndpointCatalog()
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	blockingFetch := func(context.Context) ([]openai.Model, error) {
+		<-release
+		return []openai.Model{{ID: "m"}}, nil
+	}
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		doRelease()
+		wg.Wait()
+	})
+
+	// Fill the catalog with in-flight loads.
+	for i := 0; i < maxEndpointCatalogEntries; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _ = cat.Models(context.Background(), fmt.Sprintf("key-%d", i), false, blockingFetch)
+		}(i)
+	}
+	waitFor := func(cond func() bool, msg string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatal(msg)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitFor(func() bool {
+		cat.mu.Lock()
+		defer cat.mu.Unlock()
+		if len(cat.entries) != maxEndpointCatalogEntries {
+			return false
+		}
+		for _, e := range cat.entries {
+			if e.inflight == nil {
+				return false
+			}
+		}
+		return true
+	}, "catalog did not fill with in-flight entries")
+
+	// One more key while every entry is mid-fetch: a slot must be freed.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = cat.Models(context.Background(), "key-over", false, blockingFetch)
+	}()
+	waitFor(func() bool {
+		cat.mu.Lock()
+		defer cat.mu.Unlock()
+		_, ok := cat.entries["key-over"]
+		return ok
+	}, "over-cap key was never admitted")
+
+	cat.mu.Lock()
+	size := len(cat.entries)
+	cat.mu.Unlock()
+	if size > maxEndpointCatalogEntries {
+		t.Fatalf("catalog holds %d entries, want <= %d", size, maxEndpointCatalogEntries)
 	}
 }

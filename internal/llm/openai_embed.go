@@ -36,24 +36,24 @@ type embeddingResponse struct {
 	} `json:"error"`
 }
 
-// PostEmbeddings calls POST {baseURL}/embeddings. An empty key sends no
-// Authorization header. The returned vectors follow the input order.
-func PostEmbeddings(ctx context.Context, baseURL, apiKey, model string, texts []string) ([][]float32, error) {
-	if len(texts) == 0 {
-		return nil, nil
-	}
+// postJSON sends payload as a JSON POST to {baseURL}/{path} through the
+// shared embeddings client and returns the raw response body. label names the
+// operation in validation errors ("embedding model is empty"); the status
+// error names the endpoint path instead ("embeddings endpoint returned …").
+// An empty apiKey sends no Authorization header.
+func postJSON(ctx context.Context, baseURL, apiKey, model, path, label string, payload any) ([]byte, error) {
 	if strings.TrimSpace(model) == "" {
-		return nil, fmt.Errorf("embedding model is empty")
+		return nil, fmt.Errorf("%s model is empty", label)
 	}
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
-		return nil, fmt.Errorf("embedding endpoint is empty")
+		return nil, fmt.Errorf("%s endpoint is empty", label)
 	}
-	body, err := json.Marshal(map[string]any{"model": model, "input": texts})
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/embeddings", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/"+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +71,20 @@ func PostEmbeddings(ctx context.Context, baseURL, apiKey, model string, texts []
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("embeddings endpoint returned %s", resp.Status)
+		return nil, fmt.Errorf("%s endpoint returned %s", path, resp.Status)
+	}
+	return raw, nil
+}
+
+// PostEmbeddings calls POST {baseURL}/embeddings. An empty key sends no
+// Authorization header. The returned vectors follow the input order.
+func PostEmbeddings(ctx context.Context, baseURL, apiKey, model string, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	raw, err := postJSON(ctx, baseURL, apiKey, model, "embeddings", "embedding", map[string]any{"model": model, "input": texts})
+	if err != nil {
+		return nil, err
 	}
 	var parsed embeddingResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -123,40 +136,13 @@ func PostRerank(ctx context.Context, baseURL, apiKey, model, query string, docum
 	if len(documents) == 0 {
 		return nil, nil
 	}
-	if strings.TrimSpace(model) == "" {
-		return nil, fmt.Errorf("rerank model is empty")
-	}
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if baseURL == "" {
-		return nil, fmt.Errorf("rerank endpoint is empty")
-	}
-	body, err := json.Marshal(map[string]any{
+	raw, err := postJSON(ctx, baseURL, apiKey, model, "rerank", "rerank", map[string]any{
 		"model":     model,
 		"query":     query,
 		"documents": documents,
 	})
 	if err != nil {
 		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/rerank", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(apiKey) != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	resp, err := embedHTTP.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("rerank endpoint returned %s", resp.Status)
 	}
 	var parsed rerankResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {

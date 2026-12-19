@@ -24,10 +24,14 @@ func (m *Manager) applyReportedLimitLocked() {
 		// never persist it as a confirmed window or an explicit setting.
 		m.Settings.ContextLimit = 0
 		m.limitResolved = false
+		m.retryNeeded = true
+		m.revision++
 		return
 	}
 	m.Settings.ContextLimit = m.reportedLimit
 	m.limitResolved = m.limitSource != "registry"
+	m.retryNeeded = !m.limitResolved
+	m.revision++
 }
 
 func (m *Manager) resetLimitLocked() {
@@ -43,6 +47,8 @@ func (m *Manager) resetLimitLocked() {
 		m.Settings.ContextLimit = m.configuredLimit
 		m.limitSource = "manual"
 	}
+	m.retryNeeded = false
+	m.revision++
 }
 
 // SetConfiguredLimit records an explicit edit even if the value happens to

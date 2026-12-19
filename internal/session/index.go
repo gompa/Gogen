@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"gogen/internal/filelock"
 	"gogen/internal/ioutil"
 	"gogen/internal/llm"
 )
@@ -68,15 +69,24 @@ var (
 // changes working directories (the web working-dir switch) the map would
 // otherwise retain one full session listing per directory for the life of the
 // process. The sweep is deliberately amortized (only past the threshold), so
-// the common single-directory case never pays for it.
+// the common single-directory case never pays for it. It also acts as the
+// HARD size cap: past it, fresh entries are evicted oldest-first so more than
+// this many never accumulate (REVIEW_FINDINGS additional issues).
 const listCacheSweepThreshold = 64
 
-// cacheList stores a freshly built listing for cacheKey and, past the
-// threshold, drops entries that are already past the TTL. Expired entries can
-// never be served (the read path requires age < 1s), so removing them is
-// transparent — it only bounds the map.
+// cacheList stores a freshly built listing for cacheKey and bounds the map:
+// past the threshold it first drops entries that are already past the TTL
+// (transparent — the read path requires age < 1s), then evicts the oldest
+// fresh entries until the cap is met, so the map can never grow without bound
+// as working directories change.
+//
+// It stores a COPY of info: the cold-List caller keeps and returns the slice
+// it built, so caching it by reference let a caller mutate the cached listing
+// (REVIEW_FINDINGS additional issues).
 func cacheList(cacheKey string, info []SessionInfo) {
 	now := time.Now()
+	cp := make([]SessionInfo, len(info))
+	copy(cp, info)
 	listCacheMu.Lock()
 	if len(listCache) >= listCacheSweepThreshold {
 		for k, ce := range listCache {
@@ -85,7 +95,24 @@ func cacheList(cacheKey string, info []SessionInfo) {
 			}
 		}
 	}
-	listCache[cacheKey] = listCacheEntry{info: info, time: now}
+	// Hard cap: if the map is still full of FRESH entries and this key is new,
+	// evict the oldest ones until it fits.
+	if _, exists := listCache[cacheKey]; !exists {
+		for len(listCache) >= listCacheSweepThreshold {
+			var oldestKey string
+			var oldest time.Time
+			for k, ce := range listCache {
+				if oldestKey == "" || ce.time.Before(oldest) {
+					oldestKey, oldest = k, ce.time
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(listCache, oldestKey)
+		}
+	}
+	listCache[cacheKey] = listCacheEntry{info: cp, time: now}
 	listCacheMu.Unlock()
 }
 
@@ -212,7 +239,7 @@ func (s *Store) List(workingDir string) ([]SessionInfo, error) {
 			}
 		}
 		if needsRewrite {
-			_ = s.writeIndex(workingDir, idx)
+			_ = s.writeIndexLocked(workingDir, idx)
 		}
 		slices.SortFunc(idx.Entries, func(a, b sessionIndexEntry) int { return b.Updated.Compare(a.Updated) })
 		out := make([]SessionInfo, len(idx.Entries))
@@ -281,7 +308,7 @@ func (s *Store) List(workingDir string) ([]SessionInfo, error) {
 	// Persist the index for next time (best-effort).
 	if len(idx.Entries) > 0 {
 		slices.SortFunc(idx.Entries, func(a, b sessionIndexEntry) int { return b.Updated.Compare(a.Updated) })
-		_ = s.writeIndex(workingDir, idx)
+		_ = s.writeIndexLocked(workingDir, idx)
 	}
 	slices.SortFunc(items, func(a, b item) int { return b.updated.Compare(a.updated) })
 	out := make([]SessionInfo, len(items))
@@ -483,6 +510,43 @@ func (s *Store) writeIndex(workingDir string, idx *sessionIndex) error {
 	return ioutil.WriteFileAtomicNoSync(indexPath, data, 0o600)
 }
 
+// indexLockFile is the advisory cross-process lock file that serializes
+// index.json read-modify-write transactions. It sits beside the index inside
+// the sessions directory, is never renamed or deleted (the filelock contract:
+// a lock on a replaced inode protects nothing), and does not end in .json, so
+// sessionFiles/List ignore it.
+const indexLockFile = "index.lock"
+
+// acquireIndexLock takes the advisory cross-process lock guarding a sessions
+// directory's index.json and returns its release func. Callers must hold s.mu
+// (it reads s.globalDir via s.dir); the lock file is created under the
+// sessions directory, which the caller is responsible for having created.
+func (s *Store) acquireIndexLock(dir string) (func(), error) {
+	lock, err := filelock.Acquire(filepath.Join(dir, indexLockFile))
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = lock.Release() }, nil
+}
+
+// writeIndexLocked writes idx under the advisory cross-process index lock.
+// Callers must hold s.mu. It exists for the List migration/legacy-rebuild
+// paths, which build a full index snapshot instead of going through
+// mutateIndex; guarding their write with the same lock keeps every index.json
+// writer serialized across processes.
+func (s *Store) writeIndexLocked(workingDir string, idx *sessionIndex) error {
+	dir := s.dir(workingDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	release, err := s.acquireIndexLock(dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return s.writeIndex(workingDir, idx)
+}
+
 // mutateIndex reads the session metadata index, applies mutate, and writes it
 // back when mutate reports a change. When createIfMissing is false and no
 // index file exists, the mutation is a no-op; when true, a fresh empty index
@@ -491,18 +555,37 @@ func (s *Store) writeIndex(workingDir string, idx *sessionIndex) error {
 // mutators swallow them, matching their historical behavior. Callers must hold
 // s.mu so the read-modify-write of index.json cannot interleave with another
 // mutator.
-// mutateIndex applies mutate to the session index and rewrites it. Callers
-// hold s.mu, so the read-modify-write is atomic WITHIN this process; across
-// processes it is not (two hosts saving at once used to drop one entry).
 //
-// mergeOnDisk makes the upsert path resilient to that: after mutate, entries
-// that another process added to the index since it was read are appended
-// instead of being overwritten. Only the upsert passes it — the delete paths
-// must NOT, or a tombstone would resurrect the entry it removed.
+// mutateIndex applies mutate to the session index and rewrites it. Callers
+// hold s.mu, so the read-modify-write is atomic WITHIN this process; the
+// advisory file lock taken below makes it atomic ACROSS processes too (two
+// hosts saving at once used to read the same index and overwrite each other,
+// dropping a session from List/LatestID/prune — REVIEW_FINDINGS #2a).
+//
+// mergeOnDisk additionally appends entries that another process added to the
+// index between the read and the write (the upsert path). Delete paths must
+// NOT pass it (a tombstone would resurrect the entry it removed). Even with
+// the file lock the merge is retained: it is a cheap second line of defence
+// for a writer that bypassed the lock (a legacy/older gogen binary).
 func (s *Store) mutateIndex(workingDir string, createIfMissing, mergeOnDisk bool, mutate func(idx *sessionIndex) bool) error {
 	if !s.enabled {
 		return nil
 	}
+	dir := s.dir(workingDir)
+	if createIfMissing {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	} else if _, err := os.Stat(dir); err != nil {
+		// No sessions directory: there is no index to mutate, so the read-modify-
+		// write is a no-op (and must not create the directory as a side effect).
+		return nil
+	}
+	release, err := s.acquireIndexLock(dir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	idx := s.readIndex(workingDir)
 	if idx == nil {
 		if !createIfMissing {

@@ -480,12 +480,11 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 	a.Enabled = enabled
 	a.UpdatedAt = s.now()
 	if enabled {
-		if next, err := NextRun(a.Schedule, a.UpdatedAt); err == nil {
-			a.NextRunAt = &next
-		} else {
-			a.NextRunAt = nil
-			log.Printf("automation %s: schedule yields no next run, keeping it disabled-pending: %v", id, err)
-		}
+		// initialNextRun preserves a past once-schedule's stored At verbatim (so
+		// the normal catch-up policy applies to the REAL instant) instead of
+		// storing a zero time, and takes the next future occurrence for a
+		// recurrence; nil when the schedule yields no run (REVIEW_FINDINGS #9b).
+		a.NextRunAt = initialNextRun(a.Schedule, a.UpdatedAt)
 	}
 	if err := s.saveAutomations(); err != nil {
 		// Roll the in-memory row back: with the mutation left in place a
@@ -607,14 +606,11 @@ func (s *Store) Update(updated *Automation) error {
 	case scheduleChanged:
 		stored.NextRunAt = initialNextRun(stored.Schedule, stored.UpdatedAt)
 	case !wasEnabled && stored.Enabled:
-		// Fresh enable with an unchanged schedule: next from now, exactly
-		// like SetEnabled(true).
-		if next, err := NextRun(stored.Schedule, stored.UpdatedAt); err == nil {
-			stored.NextRunAt = &next
-		} else {
-			stored.NextRunAt = nil
-			log.Printf("automation %s: schedule yields no next run: %v", stored.ID, err)
-		}
+		// Fresh enable with an unchanged schedule: same as SetEnabled(true).
+		// initialNextRun keeps a past once-schedule's At and yields nil for a
+		// recurrence with no future occurrence instead of storing a zero time
+		// (REVIEW_FINDINGS #9b).
+		stored.NextRunAt = initialNextRun(stored.Schedule, stored.UpdatedAt)
 		// Unchanged schedule on an already-enabled row keeps its stored
 		// next_run_at: a prompt edit must not delay an imminent run.
 	}
@@ -715,6 +711,18 @@ func (s *Store) ClaimDue(now time.Time, catchup time.Duration) []Claim {
 	}
 	var claims []Claim
 	changed := false
+	// Rollback journal for the advance commit point below. The in-memory row
+	// mutations and missed-run appends must not survive a failed advance save:
+	// with memory diverged from disk, the next sweep would skip the row once
+	// (seen-vs-disk mismatch) and then claim the same occurrence again, firing
+	// it twice. Snapshot each touched row and the runs tail so a failed save
+	// restores disk-consistent state and returns no claims.
+	type rowSnapshot struct {
+		ptr  *Automation
+		prev Automation
+	}
+	var rollback []rowSnapshot
+	runsLen := len(s.runs)
 	for _, a := range s.autos {
 		if !a.Enabled || a.NextRunAt == nil || a.NextRunAt.After(now) {
 			continue
@@ -727,6 +735,7 @@ func (s *Store) ClaimDue(now time.Time, catchup time.Duration) []Claim {
 			// instead of twice.
 			continue
 		}
+		rollback = append(rollback, rowSnapshot{ptr: a, prev: a.clone()})
 		planned := *a.NextRunAt
 		if now.Sub(planned) > catchup {
 			// Missed while GoGen was not running: record and advance.
@@ -753,7 +762,13 @@ func (s *Store) ClaimDue(now time.Time, catchup time.Duration) []Claim {
 	}
 	if changed {
 		if err := s.saveAutomations(); err != nil {
-			log.Printf("automation store: advance save failed: %v", err)
+			log.Printf("automation store: claim aborted: advance save failed: %v", err)
+			for _, rb := range rollback {
+				*rb.ptr = rb.prev
+			}
+			clear(s.runs[runsLen:])
+			s.runs = s.runs[:runsLen]
+			return nil
 		}
 		if err := s.saveRuns(); err != nil {
 			log.Printf("automation store: run-history save failed: %v", err)
@@ -821,7 +836,8 @@ func (s *Store) RecordFire(autoID string, plannedAt time.Time) (string, error) {
 	if err := s.reloadAutomationsLocked(); err != nil {
 		return "", err
 	}
-	if _, ok := s.autos[autoID]; !ok {
+	auto, ok := s.autos[autoID]
+	if !ok {
 		return "", fmt.Errorf("no automation with id %s", autoID)
 	}
 	if err := s.reloadRunsLocked(); err != nil {
@@ -840,11 +856,41 @@ func (s *Store) RecordFire(autoID string, plannedAt time.Time) (string, error) {
 		Host: s.host,
 		PID:  s.pid,
 	}
+	// Capture the automation's Last* mirror so a failed persistence can restore
+	// it (appendRunLocked overwrites them).
+	prevLastAt, prevLastStatus := cloneTime(auto.LastRunAt), auto.LastRunStatus
 	s.appendRunLocked(run)
 	if err := s.saveRuns(); err != nil {
+		// The run row never reached disk, so undo its in-memory mirror too.
+		s.removeRunLocked(run.ID)
+		auto.LastRunAt, auto.LastRunStatus = prevLastAt, prevLastStatus
 		return "", err
 	}
-	return run.ID, s.saveAutomations()
+	if err := s.saveAutomations(); err != nil {
+		// The run row was persisted as "running" but the automation row (its
+		// Last* mirror) could not be saved. Reporting failure while leaving an
+		// unowned running row behind is the bug (REVIEW_FINDINGS #9a): roll the
+		// run row back (drop it in memory and rewrite the history without it) and
+		// restore the automation mirror, so a reported failure leaves no phantom
+		// running run. Best-effort: if the rollback write also fails the startup
+		// reconciler will see the orphan, but we never claim success.
+		auto.LastRunAt, auto.LastRunStatus = prevLastAt, prevLastStatus
+		s.removeRunLocked(run.ID)
+		_ = s.saveRuns()
+		return "", err
+	}
+	return run.ID, nil
+}
+
+// removeRunLocked drops the run row with the given id from the in-memory
+// history. Used to roll back a RecordFire whose persistence reported failure.
+func (s *Store) removeRunLocked(id string) {
+	for i := range s.runs {
+		if s.runs[i].ID == id {
+			s.runs = append(s.runs[:i], s.runs[i+1:]...)
+			return
+		}
+	}
 }
 
 // RecordFinish stores the terminal outcome of a fired run (and the headless

@@ -56,6 +56,11 @@ const (
 	// execute_command may run without producing any output before it is
 	// killed; 0 in the config falls back to this default.
 	DefaultCommandIdleTimeoutSecs = 300
+	// DefaultCommandMaxDurationSecs is the wall-clock ceiling on one foreground
+	// execute_command call, regardless of output. It complements the idle
+	// timeout: a command that keeps printing forever (a noisy infinite loop)
+	// never trips the idle killer, so it is bounded here instead.
+	DefaultCommandMaxDurationSecs = 3600
 	// DefaultSessionMaxCount is the maximum saved sessions per working dir.
 	DefaultSessionMaxCount = 50
 	// DefaultSessionMaxAgeDays is the retention window for saved sessions.
@@ -448,6 +453,7 @@ type Config struct {
 
 	CommandSandbox         string // off, bwrap (bubblewrap when available)
 	CommandIdleTimeoutSecs int    // execute_command idle (no-output) timeout; 0 = default 300s
+	CommandMaxDurationSecs int    // execute_command wall-clock cap; 0 = default 3600s
 
 	// PreserveReasoning controls chat_template_kwargs.preserve_reasoning for
 	// self-hosted OpenAI-compatible servers: auto (probe /props), on, off.
@@ -628,6 +634,79 @@ type Config struct {
 	// so instances in different projects get their own display row; set it
 	// explicitly when two instances share one project folder.
 	StatusDisplaySource string
+
+	// HubKey is the bearer key the hub tunnel authenticates with
+	// (gb_<keyid>_<secret>). It is a secret: never pushed to a browser and
+	// written to the config file only with --save-config-secrets. It comes
+	// from the hub dashboard (or --hub <key> / GOGEN_HUB for one run).
+	HubKey string
+	// HubEnabled is the persisted on/off switch for the hub tunnel
+	// ("on"/"off"; empty = off). The settings tab toggles it live.
+	HubEnabled string
+	// HubForced is the process-level override of the enable switch (--hub /
+	// GOGEN_HUB, "on"/"off"/""). It is not a config-file setting: it is
+	// derived at merge time and never persisted, so a run's command line
+	// cannot leak into the user's config file. Empty means hub_enabled
+	// decides.
+	HubForced string
+}
+
+// DefaultHubURL is the hub endpoint the tunnel dials. It is not
+// user-configurable: the endpoint is ours. GOGEN_HUB_URL overrides it for
+// tests and smoke runs.
+//
+// TODO: the real hub host.
+const DefaultHubURL = "https://hub.gogen.example"
+
+// HubURLEnv is the developer override of the hub endpoint (tests, smoke
+// runs). It is not a user setting.
+const HubURLEnv = "GOGEN_HUB_URL"
+
+// HubBareValue is what a bare `--hub` and GOGEN_HUB=on/1 use: enable the
+// tunnel with the already-stored key instead of carrying one.
+const HubBareValue = "1"
+
+// HubValueIsKey reports whether a --hub / GOGEN_HUB value is an API key rather
+// than the bare "enable with the stored key" marker (on/1/true/yes).
+func HubValueIsKey(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	_, isOnOff := onoff.Parse(v)
+	return !isOnOff
+}
+
+// HubURL returns the hub base URL: GOGEN_HUB_URL when set, DefaultHubURL
+// otherwise.
+func HubURL() string {
+	if v := strings.TrimSpace(os.Getenv(HubURLEnv)); v != "" {
+		return v
+	}
+	return DefaultHubURL
+}
+
+// HubActive reports whether the hub tunnel runs: on when --hub / GOGEN_HUB
+// set it for this run, else the persisted hub_enabled toggle.
+func (c *Config) HubActive() bool {
+	if c == nil {
+		return false
+	}
+	if on, ok := onoff.Parse(c.HubForced); ok {
+		return on
+	}
+	on, _ := onoff.Parse(c.HubEnabled)
+	return on
+}
+
+// HubLocked reports whether a command-line/env flag (--hub / GOGEN_HUB) owns
+// the enable switch for this run, so the settings toggle cannot change it.
+func (c *Config) HubLocked() bool {
+	if c == nil {
+		return false
+	}
+	_, ok := onoff.Parse(c.HubForced)
+	return ok
 }
 
 // Defaults returns built-in default configuration values.
@@ -677,6 +756,7 @@ func Defaults() Config {
 		WebFetchMode:              "https",
 		CommandSandbox:            "off",
 		CommandIdleTimeoutSecs:    DefaultCommandIdleTimeoutSecs,
+		CommandMaxDurationSecs:    DefaultCommandMaxDurationSecs,
 		PreserveReasoning:         "auto",
 		Board:                     "off",
 		BoardMaxItems:             DefaultBoardMaxItems,

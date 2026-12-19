@@ -91,20 +91,15 @@ func (t *apiErrorBodyTransport) RoundTrip(req *http.Request) (*http.Response, er
 	// Read at most the cap (peeking one byte past it): the head is inspected
 	// and rewritten only when it is the whole body. An oversize body is left
 	// to the SDK, with the bytes already read spliced back in front.
-	head, err := io.ReadAll(io.LimitReader(res.Body, apiErrorMaxBodyBytes+1))
+	head, tooLarge, err := readCappedBody(res, apiErrorMaxBodyBytes)
 	if err != nil {
-		_ = res.Body.Close()
 		return nil, err
 	}
-	if len(head) > apiErrorMaxBodyBytes {
-		res.Body = splicedBody{io.MultiReader(bytes.NewReader(head), res.Body), res.Body}
+	if tooLarge {
 		return res, nil
 	}
-	_ = res.Body.Close()
-	// Restore the body unconditionally: the SDK still needs a readable
-	// stream even when nothing is rewritten.
-	res.Body = io.NopCloser(bytes.NewReader(head))
-	res.ContentLength = int64(len(head))
+	// The helper restored the body unconditionally: the SDK still needs a
+	// readable stream even when nothing is rewritten.
 	if rewritten, ok := normalizeAPIErrorBody(head); ok {
 		res.Body = io.NopCloser(bytes.NewReader(rewritten))
 		res.ContentLength = int64(len(rewritten))
@@ -116,14 +111,6 @@ func (t *apiErrorBodyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		}
 	}
 	return res, nil
-}
-
-// splicedBody re-joins an already-read prefix with the unread remainder of a
-// response body, so an oversize error body streams on byte-for-byte; Close
-// closes the underlying stream.
-type splicedBody struct {
-	io.Reader
-	io.Closer
 }
 
 // normalizeAPIErrorBody returns the {"error":{"message":…}} replacement for a

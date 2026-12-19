@@ -3,7 +3,6 @@ package llm
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"mime"
 	"net/http"
 	"strings"
@@ -51,25 +50,20 @@ func (t *jsonSniffTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if resp.StatusCode >= 400 || isJSONContentType(resp.Header.Get("Content-Type")) {
 		return resp, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, jsonSniffMaxBody+1))
+	body, tooLarge, err := readCappedBody(resp, jsonSniffMaxBody)
 	if err != nil {
-		_ = resp.Body.Close()
 		return nil, err
 	}
-	if len(body) > jsonSniffMaxBody {
+	if tooLarge {
 		// Too large to judge. Fail OPEN and non-destructively, the same way
-		// apiErrorBodyTransport handles an oversize error body: splice the
-		// bytes already read back in front of the unread remainder and leave
-		// the Content-Type and ContentLength untouched, so the request behaves
-		// exactly as it would without this transport (the existing
+		// apiErrorBodyTransport handles an oversize error body: the bytes
+		// already read were spliced back in front of the unread remainder and
+		// the Content-Type and ContentLength are left untouched, so the request
+		// behaves exactly as it would without this transport (the existing
 		// content-type decode error path stays reachable) instead of turning
 		// into a new kind of failure or a truncated body.
-		resp.Body = splicedBody{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
 		return resp, nil
 	}
-	_ = resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
 	if json.Valid(bytes.TrimSpace(body)) {
 		resp.Header.Set("Content-Type", "application/json")
 	}

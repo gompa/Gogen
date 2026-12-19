@@ -14,6 +14,9 @@ import (
 type deltaFile struct {
 	Messages    []llm.Message `json:"messages"`
 	TokenCounts []int         `json:"tokenCounts,omitempty"`
+	// Usage carries the cumulative session totals at delta-write time so a
+	// restore from a delta keeps the tooltip's Session section populated.
+	Usage *SessionUsage `json:"usage,omitempty"`
 	// BaseCount is the number of messages in the full snapshot this delta
 	// was written against (the message index where Messages starts). Load
 	// uses it to tell "snapshot is the delta's base" (merge) from "snapshot

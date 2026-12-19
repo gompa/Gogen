@@ -74,6 +74,12 @@ func ConfigFileHasSecrets(path string) bool {
 	if cfg.StatusDisplayToken != "" {
 		return true
 	}
+	// The hub tunnel key (hub_key) is a secret row too: a file that stores
+	// only this key must count as secret-bearing or the next unforced save
+	// silently drops it.
+	if cfg.HubKey != "" {
+		return true
+	}
 	for _, p := range cfg.OpenAIProviders {
 		if p.APIKey != "" {
 			return true

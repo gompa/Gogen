@@ -6,6 +6,18 @@ import (
 	"gogen/internal/llm"
 )
 
+// SessionUsage is the persisted lifetime token accounting for a session
+// (mirrors agent.UsageAccumulator without importing the agent package).
+type SessionUsage struct {
+	TotalPromptTokens     int `json:"promptTokens,omitempty"`
+	TotalCompletionTokens int `json:"completionTokens,omitempty"`
+	TotalCachedTokens     int `json:"cachedTokens,omitempty"`
+	TotalTurns            int `json:"turns,omitempty"`
+}
+
+// IsZero reports whether no usage has been accumulated.
+func (u SessionUsage) IsZero() bool { return u == SessionUsage{} }
+
 // SessionSnapshot is persisted conversation state.
 type SessionSnapshot struct {
 	WorkingDir string
@@ -31,6 +43,11 @@ type SessionSnapshot struct {
 	Messages       []llm.Message
 	TokenCounts    []int // pre-computed token counts per message (nil if unavailable)
 	ContextLimit   int   // resolved context window size (0 = unknown)
+	// ContextLimitEstimate is a known-but-unconfirmed window (models.dev
+	// estimate or provider advertisement). It pre-warms a restore as a
+	// provisional value instead of the 16k fallback while validation runs.
+	ContextLimitEstimate int
+	Usage                SessionUsage
 	// ParentID is non-empty for nested (subagent) sessions. Nested sessions
 	// are excluded from the flat saved list, cascade-deleted with their
 	// parent, and capped per parent (D2).

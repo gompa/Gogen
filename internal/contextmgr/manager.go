@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gogen/internal/config"
 	"gogen/internal/debuglog"
 	"gogen/internal/llm"
 	"gogen/internal/onoff"
+	"gogen/internal/randhex"
 )
 
 // SummaryPrefix marks messages produced by compaction. Summaries are stored
@@ -242,6 +244,24 @@ type Manager struct {
 	// unresolved (and displayed as unknown) instead of being pinned to the
 	// display fallback. Guarded by mu.
 	lastLimitAttempt time.Time
+	// revision increments on every change to the snapshot-visible window
+	// state (probe resolution, invalidation, restore, settings). Context
+	// snapshots carry it so clients can drop an older async probe that
+	// finished after a newer snapshot. Guarded by mu.
+	revision uint64
+	// retryNeeded is set when a probe could not resolve the window and
+	// cleared on any successful resolution or fresh route. RetryDue uses it
+	// so a failed restore/turn probe heals from read paths without probing
+	// on every call. Guarded by mu.
+	retryNeeded bool
+	// epoch identifies this manager instance across process restarts and
+	// session reloads, so clients can reset their per-runtime ordering
+	// baseline (see ContextSnapshot.Epoch). Immutable after construction.
+	epoch string
+	// snapshotSeq orders context snapshots monotonically within one manager
+	// instance (see ContextSnapshot.Sequence). Atomic because snapshot reads
+	// run under RLock.
+	snapshotSeq atomic.Uint64
 }
 
 func NewManager(provider llm.LLMProvider, settings Settings) *Manager {
@@ -252,6 +272,7 @@ func NewManager(provider llm.LLMProvider, settings Settings) *Manager {
 		minMiddleTokens:      defaultMinMiddleTokens,
 		requireSummaryShrink: true,
 		configuredLimit:      max(0, settings.ContextLimit),
+		epoch:                randhex.ID(8, "ctx-"),
 	}
 	m.resetLimitLocked()
 	return m
@@ -340,7 +361,11 @@ func (m *Manager) UpdateSettingsFunc(fn func(Settings) Settings) {
 func (m *Manager) applySettingsLocked(next Settings) {
 	limitChanged := next.ContextLimit != m.Settings.ContextLimit
 	wasPinned := m.pinnedLocked()
+	changed := next != m.Settings
 	m.Settings = next
+	if changed {
+		m.revision++
+	}
 	if limitChanged {
 		m.configuredLimit = max(0, next.ContextLimit)
 	}
@@ -368,6 +393,16 @@ func (m *Manager) RefreshAfterModelChange(ctx context.Context) {
 	m.EnsureContextLimit(ctx)
 }
 
+// RefreshRestoredLimit re-resolves the context window for a restored session.
+// Unlike RefreshAfterModelChange it keeps the persisted (pre-warmed) window
+// visible while the probe is in flight, so clients do not flash the
+// provisional fallback during validation. If the probe cannot resolve a
+// window, the unconfirmed restored value is cleared and a retry is allowed
+// (see Agent.RequestContextSync in the agent package).
+func (m *Manager) RefreshRestoredLimit(ctx context.Context) {
+	m.ensureContextLimit(ctx, true)
+}
+
 // InvalidateContextLimit drops route-specific estimates and invalidates any
 // in-flight probe without provider I/O. Explicit pins survive endpoint changes.
 func (m *Manager) InvalidateContextLimit() {
@@ -379,6 +414,12 @@ func (m *Manager) InvalidateContextLimit() {
 // EnsureContextLimit resolves the active route outside the lock. A late
 // response must not overwrite a newer probe, model switch or user override.
 func (m *Manager) EnsureContextLimit(ctx context.Context) {
+	m.ensureContextLimit(ctx, false)
+}
+
+// ensureContextLimit is EnsureContextLimit with an optional restored-window
+// preservation mode (see RefreshRestoredLimit).
+func (m *Manager) ensureContextLimit(ctx context.Context, keepRestored bool) {
 	type windowProvider interface {
 		ContextWindow(context.Context) (int, string, error)
 	}
@@ -390,7 +431,7 @@ func (m *Manager) EnsureContextLimit(ctx context.Context) {
 	m.mu.Lock()
 	interval := limitRetryInterval
 	if m.limitResolved {
-		if !detailed && !scoped {
+		if !detailed && !scoped && !keepRestored {
 			m.mu.Unlock()
 			return
 		}
@@ -424,9 +465,14 @@ func (m *Manager) EnsureContextLimit(ctx context.Context) {
 	}
 	if ctx.Err() != nil {
 		m.lastLimitAttempt = time.Time{}
+		m.retryNeeded = true
 		return
 	}
 	if err != nil {
+		m.retryNeeded = true
+		if keepRestored {
+			m.clearRestoredLimitLocked()
+		}
 		return
 	}
 	if limit <= 0 {
@@ -436,19 +482,98 @@ func (m *Manager) EnsureContextLimit(ctx context.Context) {
 			m.selfHosted = true
 			if m.adaptiveLocked() && !m.pinnedLocked() {
 				m.Settings.ContextLimit, m.limitSource, m.limitResolved = 0, "fallback", false
+				m.revision++
 			}
+		}
+		m.retryNeeded = true
+		if keepRestored {
+			m.clearRestoredLimitLocked()
 		}
 		return
 	}
 	if m.limitSource == "runtime" && (source == "registry" || source == "catalog") {
 		return // weaker evidence cannot replace a confirmed serving window
 	}
-	m.reportedLimit = limit
+	if m.reportedLimit != limit {
+		m.reportedLimit = limit
+		m.revision++
+	}
 	if m.pinnedLocked() {
+		m.retryNeeded = false
 		return // advisory only, including when the configured value is higher
 	}
 	m.limitSource, m.selfHosted = source, selfHosted
 	m.applyReportedLimitLocked()
+}
+
+// clearRestoredLimitLocked drops an unconfirmed persisted window after a
+// restore probe failed to resolve one. A live provider-resolved or pinned
+// window is left untouched; a restored *estimate* (already unresolved) is
+// kept as the provisional working budget instead of falling back to 16k.
+func (m *Manager) clearRestoredLimitLocked() {
+	if m.limitSource != "restored" || m.pinnedLocked() || !m.limitResolved {
+		return
+	}
+	m.Settings.ContextLimit = 0
+	m.limitSource = "fallback"
+	m.limitResolved = false
+	m.revision++
+}
+
+// RetryDue reports whether an unresolved window should be re-probed: the
+// previous attempt left it unresolved, no probe is running, and the retry
+// throttle has elapsed. Read-only; callers schedule the probe themselves
+// (Agent.RequestContextSync, with its own coalescing and bounded timeout).
+func (m *Manager) RetryDue() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.retryNeeded || m.Provider == nil || m.limitResolved || m.pinnedLocked() {
+		return false
+	}
+	return m.lastLimitAttempt.IsZero() || time.Since(m.lastLimitAttempt) >= limitRetryInterval
+}
+
+// ContextLimitEstimate returns the best-known window even when it is not a
+// confirmed serving limit (a models.dev estimate, an advertisement awaiting
+// runtime confirmation, or a restored estimate). Persistence stores it as an
+// unresolved warm start so a restore shows the estimate instead of the 16k
+// provisional fallback while validation runs. Returns 0 when no estimate
+// applies (self-hosted routes in Auto/Custom keep the documented provisional
+// budget until /props confirms a serving window).
+func (m *Manager) ContextLimitEstimate() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.limitResolved {
+		return 0
+	}
+	if m.selfHosted && m.adaptiveLocked() {
+		return 0
+	}
+	if m.reportedLimit > 0 {
+		return m.reportedLimit
+	}
+	if m.Settings.ContextLimit > 0 {
+		return m.Settings.ContextLimit
+	}
+	return 0
+}
+
+// Revision returns the current snapshot-visible window revision. Hosts and
+// the Agent context-sync component use it to detect whether a reconcile
+// changed anything worth refreshing.
+func (m *Manager) Revision() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.revision
 }
 
 // ContextLimit returns the resolved context window size.
@@ -664,12 +789,33 @@ func (m *Manager) RestoreLimit(limit int) {
 	}
 }
 
+// RestoreEstimate seeds an unresolved warm start from a persisted estimate
+// (see ContextLimitEstimate). It only applies when no explicit pin and no
+// resolved window exist, so a manual override or a confirmed snapshot limit
+// always wins. The manager keeps limitResolved=false: the value is shown as
+// provisional and is replaced by the first successful probe.
+func (m *Manager) RestoreEstimate(limit int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit <= 0 || m.pinnedLocked() || m.limitResolved || m.Settings.ContextLimit > 0 {
+		return
+	}
+	m.Settings.ContextLimit = limit
+	m.limitSource = "restored"
+	m.limitResolved = false
+	m.retryNeeded = false
+	m.lastLimitAttempt = time.Time{}
+	m.revision++
+}
+
 func (m *Manager) setRestoredLocked(limit int) {
 	m.limitEpoch++
 	m.Settings.ContextLimit = limit
 	m.limitSource = "restored"
 	m.limitResolved = limit > 0
 	m.lastLimitAttempt = time.Time{}
+	m.retryNeeded = false
+	m.revision++
 }
 
 const toolResultTruncationMarker = "\n… truncated ("
@@ -746,6 +892,20 @@ type ContextSnapshot struct {
 	// (provider probe, restore snapshot, or manual pin) and false when it
 	// is a provisional budget, not a verified window.
 	LimitResolved bool
+	// Revision identifies the window state behind this snapshot. It increases
+	// whenever the limit or its settings change (probe resolution,
+	// invalidation, restore, settings update), so clients can discard an
+	// older async probe that finished after a newer snapshot.
+	Revision uint64
+	// Epoch identifies the Manager instance that produced this snapshot.
+	// Clients reset their ordering baseline when it changes (reconnect after
+	// a server restart or session reload), so per-instance sequence/revision
+	// counters never look "older" across unrelated runtimes.
+	Epoch string
+	// Sequence is a monotonically increasing snapshot build counter within
+	// Epoch. Unlike Revision it advances on every Snapshot, ordering usage
+	// counters as well as window state.
+	Sequence uint64
 }
 
 // Snapshot estimates token usage for canonical history and the LLM view.
@@ -775,6 +935,9 @@ func (m *Manager) snapshot(canonical, llmView []llm.Message, stored int) Context
 	limit := s.ContextLimit
 	limitResolved := m.limitResolved
 	source, reported := m.limitSource, m.reportedLimit
+	revision := m.revision
+	epoch := m.epoch
+	seq := m.snapshotSeq.Add(1)
 	if m.selfHosted && !limitResolved && m.adaptiveLocked() {
 		source = "fallback"
 	}
@@ -802,6 +965,9 @@ func (m *Manager) snapshot(canonical, llmView []llm.Message, stored int) Context
 		MessageCount:    len(canonical),
 		ToolTruncated:   hasTruncatedToolResults(canonical),
 		CompactDisabled: compactAt <= 0,
+		Revision:        revision,
+		Epoch:           epoch,
+		Sequence:        seq,
 	}
 	snap.SetUsage(used, "estimate")
 	return snap

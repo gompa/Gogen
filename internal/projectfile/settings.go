@@ -138,6 +138,7 @@ var settings = []setting{
 	{key: "command_approval", env: "GOGEN_COMMAND_APPROVAL", cfg: "CommandApproval", file: "CommandApproval", writer: "CommandApproval", kind: kString, omitDefault: true},
 	{key: "command_sandbox", env: "GOGEN_COMMAND_SANDBOX", cfg: "CommandSandbox", file: "CommandSandbox", writer: "CommandSandbox", kind: kString, omitDefault: true},
 	{key: "command_idle_timeout_secs", cfg: "CommandIdleTimeoutSecs", file: "CommandIdleTimeoutSecs", writer: "CommandIdleTimeoutSecs", kind: kCommandIdleTimeout, omitDefault: true},
+	{key: "command_max_duration_secs", env: "GOGEN_COMMAND_MAX_DURATION_SECS", cfg: "CommandMaxDurationSecs", file: "CommandMaxDurationSecs", writer: "CommandMaxDurationSecs", kind: kInt, omitDefault: true},
 
 	// --- code navigation / logging ---------------------------------------
 	{key: "treesitter", env: "GOGEN_TREESITTER", cfg: "TreeSitter", file: "TreeSitter", writer: "TreeSitter", kind: kString},
@@ -225,6 +226,17 @@ var settings = []setting{
 	{key: "status_display_token", env: "GOGEN_STATUS_DISPLAY_TOKEN", cfg: "StatusDisplayToken", file: "StatusDisplayToken", writer: "StatusDisplayToken", kind: kString, secret: true},
 	{key: "status_display_source", env: "GOGEN_STATUS_DISPLAY_SOURCE", cfg: "StatusDisplaySource", file: "StatusDisplaySource", writer: "StatusDisplaySource", kind: kString, omitDefault: true},
 
+	// --- hub tunnel -------------------------------------------------------
+	// hub_enabled is the persisted on/off switch the settings tab toggles;
+	// hub_key is the API key the tunnel dials with (a secret: written only
+	// with --save-config-secrets). GOGEN_HUB is the run-level equivalent of
+	// --hub: it takes a key, or the bare on/off marker, so it is classified in
+	// Merge (see the hub override there) instead of being a plain env copy of
+	// hub_key. The hub endpoint is built in (config.DefaultHubURL) and has no
+	// setting — GOGEN_HUB_URL overrides it for tests and smoke runs only.
+	{key: "hub_enabled", cfg: "HubEnabled", file: "HubEnabled", writer: "HubEnabled", kind: kString, omitDefault: true},
+	{key: "hub_key", cfg: "HubKey", file: "HubKey", writer: "HubKey", kind: kString, secret: true},
+
 	// --- back-compat spellings --------------------------------------------
 	// parseYAMLFrontMatter aliases them onto the renamed fields above, so they
 	// are read (with a deprecation warning at merge time) but never written.
@@ -265,17 +277,27 @@ func lookupField(v reflect.Value, indexes map[string]int, name string) (reflect.
 // settings: they are derived per process (host-level MCP servers, the resolved
 // project file and its guidelines) and assigned after Merge. The coverage test
 // uses this list, so a genuinely new setting cannot hide here by accident.
-var settingsNotInFiles = []string{"HostMCPServers", "ProjectFilePath", "ProjectGuidelines"}
+// HubForced is the process-level enable override (--hub / GOGEN_HUB):
+// HubEnabled carries the persisted value, and a run's command line must not
+// be written back into the file.
+var settingsNotInFiles = []string{"HostMCPServers", "ProjectFilePath", "ProjectGuidelines", "HubForced"}
 
 // applySettings fills cfg from the file values and defaults, applying
 // env > file > default precedence (CLI flags are applied by Merge afterwards,
 // since they are not file settings).
 func applySettings(cfg *config.Config, file *FileConfig, def *config.Config) {
+	applySettingsTable(cfg, file, def, settings)
+}
+
+// applySettingsTable walks table merging env > file > default. A table whose
+// env keys are blanked (see fileOnlySettings) yields the file-plus-defaults
+// view: an empty env key means "no environment lookup" in the merge helpers.
+func applySettingsTable(cfg *config.Config, file *FileConfig, def *config.Config, table []setting) {
 	overrides := file.ContextOverrides
 	cv := reflect.ValueOf(cfg).Elem()
 	fv := reflect.ValueOf(file).Elem()
 	dv := reflect.ValueOf(def).Elem()
-	for _, s := range settings {
+	for _, s := range table {
 		if s.kind == kLegacy {
 			continue
 		}

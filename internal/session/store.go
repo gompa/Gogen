@@ -37,13 +37,15 @@ type file struct {
 	// session_rename tool) rather than derived from the first user message.
 	// The store must never regenerate a renamed label — not even one that
 	// looks like a legacy 50-char truncation (see sessionLabel).
-	LabelRenamed   bool          `json:"labelRenamed,omitempty"`
-	ProjectProfile string        `json:"projectProfile,omitempty"`
-	Todos          *TodoList     `json:"todos,omitempty"`
-	Messages       []llm.Message `json:"messages"`
-	Oneshot        bool          `json:"oneshot,omitempty"`
-	TokenCounts    []int         `json:"tokenCounts,omitempty"`
-	ContextLimit   int           `json:"contextLimit,omitempty"`
+	LabelRenamed         bool          `json:"labelRenamed,omitempty"`
+	ProjectProfile       string        `json:"projectProfile,omitempty"`
+	Todos                *TodoList     `json:"todos,omitempty"`
+	Messages             []llm.Message `json:"messages"`
+	Oneshot              bool          `json:"oneshot,omitempty"`
+	TokenCounts          []int         `json:"tokenCounts,omitempty"`
+	ContextLimit         int           `json:"contextLimit,omitempty"`
+	ContextLimitEstimate int           `json:"contextLimitEstimate,omitempty"`
+	Usage                *SessionUsage `json:"usage,omitempty"`
 	// ParentID marks nested (subagent) sessions; the flat session list
 	// excludes them and deleting the parent cascades.
 	ParentID string `json:"parentID,omitempty"`

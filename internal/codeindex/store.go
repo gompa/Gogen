@@ -1,6 +1,7 @@
 package codeindex
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -157,12 +158,8 @@ func loadStoredWithMeta(root string, meta metaFile) (stored, bool) {
 		return stored{}, false
 	}
 	defer r.Close()
-	cb, err := readIndexFile(r, chunksName, maxChunksFileBytes)
-	if err != nil {
-		return stored{}, false
-	}
-	var chunks []diskChunk
-	if json.Unmarshal(cb, &chunks) != nil || len(chunks) != meta.Chunks {
+	chunks, ok := readChunksFile(r, chunksName, maxChunksFileBytes)
+	if !ok || len(chunks) != meta.Chunks {
 		return stored{}, false
 	}
 	for _, c := range chunks {
@@ -174,25 +171,74 @@ func loadStoredWithMeta(root string, meta metaFile) (stored, bool) {
 	if want <= 0 || want > maxVectorsFileBytes {
 		return stored{}, false
 	}
-	vb, err := readIndexFile(r, vectorsName, want)
-	if err != nil || int64(len(vb)) != want {
+	// Stream the vector rows straight from disk instead of ReadAll-ing the
+	// whole file into a scratch []byte and then copying every row out of it:
+	// for a large index that held two full copies of the vectors at once
+	// (REVIEW_FINDINGS #6a).
+	vectors, ok := readVectorsFile(r, vectorsName, len(chunks), meta.Dimension)
+	if !ok {
 		return stored{}, false
-	}
-	width := meta.Dimension
-	vectors := make([][]float32, len(chunks))
-	for i := range chunks {
-		row := make([]float32, width)
-		for j := 0; j < width; j++ {
-			off := (i*width + j) * 4
-			row[j] = math.Float32frombits(binary.LittleEndian.Uint32(vb[off : off+4]))
-		}
-		vectors[i] = row
 	}
 	gen := ""
 	if meta.ChunksFile != "" && meta.VectorsFile != "" {
 		gen = meta.ChunksFile + "\x00" + meta.VectorsFile
 	}
 	return stored{Meta: meta, Chunks: chunks, Vectors: vectors, Gen: gen}, true
+}
+
+// readChunksFile decodes the chunk list through a JSON decoder reading the
+// file incrementally, so the raw file bytes (up to maxChunksFileBytes) are
+// never materialized in memory alongside the decoded []diskChunk
+// (REVIEW_FINDINGS #6a). The file must be a regular file no larger than limit.
+func readChunksFile(r *os.Root, name string, limit int64) ([]diskChunk, bool) {
+	info, err := r.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > limit {
+		return nil, false
+	}
+	f, err := r.Open(name)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	var chunks []diskChunk
+	if err := json.NewDecoder(io.LimitReader(f, limit+1)).Decode(&chunks); err != nil {
+		return nil, false
+	}
+	return chunks, true
+}
+
+// readVectorsFile streams the float32 matrix from disk one row at a time,
+// allocating only the destination rows and one reusable row buffer rather than
+// a whole-file scratch copy (REVIEW_FINDINGS #6a). The file must be a regular
+// file of exactly rows*width*4 bytes.
+func readVectorsFile(r *os.Root, name string, rows, width int) ([][]float32, bool) {
+	want := int64(rows) * int64(width) * 4
+	if want <= 0 || want > maxVectorsFileBytes {
+		return nil, false
+	}
+	info, err := r.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != want {
+		return nil, false
+	}
+	f, err := r.Open(name)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 1<<20)
+	rowBytes := make([]byte, width*4)
+	vectors := make([][]float32, rows)
+	for i := 0; i < rows; i++ {
+		if _, err := io.ReadFull(br, rowBytes); err != nil {
+			return nil, false
+		}
+		row := make([]float32, width)
+		for j := 0; j < width; j++ {
+			row[j] = math.Float32frombits(binary.LittleEndian.Uint32(rowBytes[j*4 : j*4+4]))
+		}
+		vectors[i] = row
+	}
+	return vectors, true
 }
 
 // readIndexFile reads one regular file in the index, bounded by limit. A
@@ -257,36 +303,46 @@ func publish(root string, meta metaFile, chunks []diskChunk, vectors [][]float32
 	}
 	meta.ChunksFile = "chunks-" + gen + ".json"
 	meta.VectorsFile = "vectors-" + gen + ".bin"
-	cb, err := json.MarshalIndent(chunks, "", "  ")
-	if err != nil {
-		return err
-	}
-	var buf []byte
+	// Validate every row up front so a dimension mismatch cannot leave a
+	// half-written generation behind.
 	for _, row := range vectors {
 		if len(row) != meta.Dimension {
 			return errors.New("vector dimension does not match the index")
 		}
-		for _, v := range row {
-			var b [4]byte
-			binary.LittleEndian.PutUint32(b[:], math.Float32bits(v))
-			buf = append(buf, b[:]...)
+	}
+	// Stream each generation file. Previous code built one giant []byte per
+	// file — a whole-matrix copy for the vectors and an append(cb,'\n') copy
+	// for the JSON — so a large index held the vectors, the output buffer and
+	// the previous cache at once (REVIEW_FINDINGS #6a). json.Encoder with an
+	// indent streams the indented JSON and writes the trailing newline itself.
+	if err := writeNewFileStream(r, meta.ChunksFile, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(chunks)
+	}); err != nil {
+		return err
+	}
+	if err := writeNewFileStream(r, meta.VectorsFile, func(w io.Writer) error {
+		var b [4]byte
+		for _, row := range vectors {
+			for _, v := range row {
+				binary.LittleEndian.PutUint32(b[:], math.Float32bits(v))
+				if _, err := w.Write(b[:]); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	if err := writeNewFile(r, meta.ChunksFile, append(cb, '\n')); err != nil {
-		return err
-	}
-	if err := writeNewFile(r, meta.VectorsFile, buf); err != nil {
+		return nil
+	}); err != nil {
 		_ = r.Remove(meta.ChunksFile)
-		return err
-	}
-	mb, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		_ = r.Remove(meta.ChunksFile)
-		_ = r.Remove(meta.VectorsFile)
 		return err
 	}
 	tmp := "meta.json.tmp"
-	if err := writeNewFile(r, tmp, append(mb, '\n')); err != nil {
+	if err := writeNewFileStream(r, tmp, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(meta)
+	}); err != nil {
 		_ = r.Remove(meta.ChunksFile)
 		_ = r.Remove(meta.VectorsFile)
 		return err
@@ -301,10 +357,12 @@ func publish(root string, meta metaFile, chunks []diskChunk, vectors [][]float32
 	return nil
 }
 
-// writeNewFile creates a generation file. An existing name (a leftover or a
-// planted symlink) is removed first, so the write never follows a link. The
-// generation names are random, so an existing regular file is not expected.
-func writeNewFile(r *os.Root, name string, body []byte) error {
+// writeNewFileStream creates a generation file and streams its content through
+// write, buffered. An existing name (a leftover or a planted symlink) is
+// removed first, so the write never follows a link. The generation names are
+// random, so an existing regular file is not expected. A write or flush failure
+// removes the partial file so no half-written generation is left behind.
+func writeNewFileStream(r *os.Root, name string, write func(io.Writer) error) error {
 	if info, err := r.Lstat(name); err == nil {
 		if info.IsDir() {
 			return fmt.Errorf("%s is a directory", name)
@@ -319,7 +377,13 @@ func writeNewFile(r *os.Root, name string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(body); err != nil {
+	bw := bufio.NewWriterSize(f, 1<<20)
+	if err := write(bw); err != nil {
+		_ = f.Close()
+		_ = r.Remove(name)
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		_ = f.Close()
 		_ = r.Remove(name)
 		return err

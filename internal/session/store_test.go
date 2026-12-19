@@ -739,3 +739,125 @@ func TestAppendMessagesWithoutSnapshotIsNoop(t *testing.T) {
 		t.Fatalf("session file should not be created by AppendMessages (stat err=%v)", err)
 	}
 }
+
+// TestSaveLoadContextEstimateRoundTrip pins the provisional warm-start field:
+// a known-but-unconfirmed window survives Save/Load separately from the
+// resolved ContextLimit.
+func TestSaveLoadContextEstimateRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStoreWithOptions(true, StoreOptions{})
+	snap := SessionSnapshot{
+		WorkingDir:           dir,
+		Model:                "m",
+		ContextLimitEstimate: 1000000,
+		Usage:                SessionUsage{TotalPromptTokens: 123, TotalCompletionTokens: 45, TotalCachedTokens: 6, TotalTurns: 2},
+		Messages:             []llm.Message{{Role: "user", Content: "hi"}},
+	}
+	if err := store.Save("est", snap); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.LoadInWorkingDir(dir, "est")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ContextLimit != 0 || loaded.ContextLimitEstimate != 1000000 {
+		t.Fatalf("loaded limits = %d/%d, want 0/1000000", loaded.ContextLimit, loaded.ContextLimitEstimate)
+	}
+	if loaded.Usage != snap.Usage {
+		t.Fatalf("loaded usage = %+v, want %+v", loaded.Usage, snap.Usage)
+	}
+}
+
+// TestRejectedDeltaDoesNotRegressUsage pins the merge guard: only a delta
+// that actually merged may replace the snapshot's persisted Usage. A stale
+// delta left on disk by a crash carries older cumulative totals and must not
+// overwrite the newer full snapshot's counters.
+func TestRejectedDeltaDoesNotRegressUsage(t *testing.T) {
+	snapshotUsage := SessionUsage{TotalPromptTokens: 900, TotalCompletionTokens: 90, TotalCachedTokens: 40, TotalTurns: 9}
+	staleUsage := SessionUsage{TotalPromptTokens: 100, TotalCompletionTokens: 10, TotalTurns: 1}
+	base := []llm.Message{{Role: "user", Content: "q1"}, {Role: "assistant", Content: "a1"}}
+	delta := []llm.Message{{Role: "user", Content: "q2"}, {Role: "assistant", Content: "a2"}}
+
+	cases := []struct {
+		name       string
+		id         string
+		removeLast bool // truncated snapshot (shorter than the delta's base)
+	}{
+		{name: "stale delta already in snapshot", id: "usage-stale"},
+		{name: "truncated snapshot drops delta", id: "usage-truncated", removeLast: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := NewStoreWithOptions(true, StoreOptions{})
+			store.SetAutoPrune(false)
+			if err := store.Save(tc.id, SessionSnapshot{WorkingDir: dir, Messages: base, Usage: snapshotUsage}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.AppendMessages(tc.id, SessionSnapshot{
+				WorkingDir: dir, Messages: delta, Usage: staleUsage,
+			}, len(base)+len(delta)); err != nil {
+				t.Fatal(err)
+			}
+			full := append(append([]llm.Message{}, base...), delta...)
+			wantMsgs := len(full)
+			if tc.removeLast {
+				full = base[:1]
+				wantMsgs = 1
+			}
+			if err := store.Save(tc.id, SessionSnapshot{WorkingDir: dir, Messages: full, Usage: snapshotUsage}); err != nil {
+				t.Fatal(err)
+			}
+			// Save removed the delta; restore the crash-left stale delta whose
+			// usage is older than the snapshot's.
+			data, err := json.Marshal(deltaFile{Messages: delta, BaseCount: len(base), Usage: &staleUsage})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(store.deltaPath(dir, tc.id), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := store.LoadInWorkingDir(dir, tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(loaded.Messages) != wantMsgs {
+				t.Fatalf("loaded %d messages, want %d", len(loaded.Messages), wantMsgs)
+			}
+			if loaded.Usage != snapshotUsage {
+				t.Fatalf("loaded usage = %+v, want snapshot usage %+v (rejected delta must not override)", loaded.Usage, snapshotUsage)
+			}
+		})
+	}
+}
+
+// TestAcceptedDeltaAppliesUsage keeps the merge side of the guard covered: a
+// delta extending the snapshot's exact base still updates the restored usage.
+func TestAcceptedDeltaAppliesUsage(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStoreWithOptions(true, StoreOptions{})
+	store.SetAutoPrune(false)
+	id := "usage-accepted"
+	oldUsage := SessionUsage{TotalPromptTokens: 10, TotalCompletionTokens: 2, TotalTurns: 1}
+	newUsage := SessionUsage{TotalPromptTokens: 25, TotalCompletionTokens: 7, TotalTurns: 2}
+	base := []llm.Message{{Role: "user", Content: "q1"}, {Role: "assistant", Content: "a1"}}
+	delta := []llm.Message{{Role: "user", Content: "q2"}, {Role: "assistant", Content: "a2"}}
+	if err := store.Save(id, SessionSnapshot{WorkingDir: dir, Messages: base, Usage: oldUsage}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendMessages(id, SessionSnapshot{
+		WorkingDir: dir, Messages: delta, Usage: newUsage,
+	}, len(base)+len(delta)); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.LoadInWorkingDir(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Messages) != len(base)+len(delta) {
+		t.Fatalf("loaded %d messages, want %d", len(loaded.Messages), len(base)+len(delta))
+	}
+	if loaded.Usage != newUsage {
+		t.Fatalf("loaded usage = %+v, want delta usage %+v", loaded.Usage, newUsage)
+	}
+}

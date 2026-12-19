@@ -59,9 +59,16 @@ type Index struct {
 	// invokes one older than the last one it invoked.
 	progressOnce   sync.Once
 	progressCh     chan progressNote
+	progressDone   chan struct{} // closed when deliverProgress exits
 	deliverMu      sync.Mutex
 	progressLatest *progressNote
 	progressSeq    uint64
+
+	// progressMu guards progressClosed and the send/close of progressCh so a
+	// Close racing a setProgress cannot send on a closed channel. It is a
+	// leaf lock (never held across a callback or another index lock).
+	progressMu     sync.Mutex
+	progressClosed bool
 
 	// The watch fields are guarded by mu. watchGen keeps a stopped
 	// goroutine from clearing a newer watch.
@@ -755,9 +762,20 @@ type progressNote struct {
 }
 
 func (ix *Index) kickProgress(p Progress) {
+	ix.progressMu.Lock()
+	defer ix.progressMu.Unlock()
+	if ix.progressClosed {
+		return
+	}
 	ix.progressOnce.Do(func() {
 		ix.progressCh = make(chan progressNote, 64)
-		go ix.deliverProgress()
+		ix.progressDone = make(chan struct{})
+		ch := ix.progressCh
+		done := ix.progressDone
+		go func() {
+			ix.deliverProgress(ch)
+			close(done)
+		}()
 	})
 	note := progressNote{seq: p.Seq, p: p}
 	select {
@@ -770,9 +788,9 @@ func (ix *Index) kickProgress(p Progress) {
 	}
 }
 
-func (ix *Index) deliverProgress() {
+func (ix *Index) deliverProgress(ch <-chan progressNote) {
 	var last uint64
-	for note := range ix.progressCh {
+	for note := range ch {
 		last = ix.deliverNote(note, last)
 		for {
 			ix.deliverMu.Lock()
@@ -784,6 +802,50 @@ func (ix *Index) deliverProgress() {
 			}
 			last = ix.deliverNote(*extra, last)
 		}
+	}
+}
+
+// Close stops the index's background work and releases its generation caches
+// so a discarded Index can be garbage-collected (REVIEW_FINDINGS #6b).
+//
+// It stops the filesystem watch, closes the progress channel and waits for the
+// delivery goroutine to exit, clears the progress callback (the closure it
+// captures would otherwise keep whatever it references reachable), and drops
+// the parsed generation, per-file cache and approximate lookup. It is safe to
+// call more than once and is a no-op for an index that never started any
+// goroutine.
+func (ix *Index) Close() {
+	// Stop the watch (reuses the existing cancellation path).
+	ix.mu.Lock()
+	ix.watchOn = false
+	ix.watchSource = nil
+	ix.restartWatchLocked()
+	// Drop generation- and folder-dependent caches.
+	ix.cached = nil
+	ix.approx = nil
+	ix.approxGen = ""
+	ix.files = nil
+	ix.filesID = Identity{}
+	ix.mu.Unlock()
+
+	// Drop the callback so the closure (and everything it captured) becomes
+	// collectable.
+	ix.SetProgress(nil)
+
+	// Stop and join the delivery goroutine. progressMu makes the close safe
+	// against a concurrent setProgress/kickProgress: both take it, and
+	// kickProgress checks progressClosed before it ever sends.
+	ix.progressMu.Lock()
+	ix.progressClosed = true
+	ch := ix.progressCh
+	done := ix.progressDone
+	ix.progressCh = nil
+	if ch != nil {
+		close(ch)
+	}
+	ix.progressMu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 

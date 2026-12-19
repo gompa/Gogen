@@ -39,6 +39,36 @@ func WriteFileAtomicNoSync(path string, content []byte, perm os.FileMode) error 
 	return writeFileSync(path, content, perm, true)
 }
 
+// ErrFileExists is returned by the exclusive (create-only) writers when the
+// target path already exists.
+var ErrFileExists = errors.New("file already exists")
+
+// WriteFileExclusive writes content to path ONLY if it does not already exist,
+// returning ErrFileExists otherwise. Unlike a Stat-then-WriteFileAtomic
+// create-only write, it has no check-then-publish race: the file is created
+// with O_CREATE|O_EXCL, so a concurrent creator is never overwritten
+// (REVIEW_FINDINGS #12). A write failure removes the partial file. It does not
+// fsync-skip; durability matches WriteFileAtomic.
+func WriteFileExclusive(path string, content []byte, perm os.FileMode) error {
+	w, err := newExclusiveAtomicWriter(path, perm, false)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(content); err != nil {
+		w.Abort()
+		return err
+	}
+	return w.Commit()
+}
+
+// NewExclusiveWriter is the streaming counterpart of WriteFileExclusive: it
+// opens path with O_CREATE|O_EXCL straight away (failing with ErrFileExists if
+// it exists) and streams content into it; Commit fsyncs/closes, Abort removes
+// the partial file.
+func NewExclusiveWriter(path string, perm os.FileMode) (*AtomicWriter, error) {
+	return newExclusiveAtomicWriter(path, perm, false)
+}
+
 // NewAtomicWriterNoSync is the streaming counterpart of WriteFileAtomicNoSync:
 // the same temp-file-plus-rename contract and permission handling, without the
 // fsyncs (see WriteFileAtomicNoSync for when that is acceptable). Callers write
@@ -81,6 +111,34 @@ type AtomicWriter struct {
 	tmpName   string
 	skipFSync bool
 	done      bool
+	// exclusive marks a create-only writer: tmp IS the final file (opened with
+	// O_CREATE|O_EXCL) and Commit must not rename (REVIEW_FINDINGS #12).
+	exclusive bool
+}
+
+// newExclusiveAtomicWriter opens the target directly with O_CREATE|O_EXCL,
+// which atomically fails (os.ErrExist -> ErrFileExists) when anything — a
+// file, directory or symlink — already occupies the path. This closes the
+// check-then-rename race a create-only Stat+WriteFileAtomic has. The child is
+// streamed straight into the final file; Abort removes the partial file.
+func newExclusiveAtomicWriter(path string, perm os.FileMode, skipFSync bool) (*AtomicWriter, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, ErrFileExists
+		}
+		return nil, err
+	}
+	if err := f.Chmod(perm); err != nil && !isChmodUnsupported(err) {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil, err
+	}
+	return &AtomicWriter{path: path, tmp: f, tmpName: path, skipFSync: skipFSync, exclusive: true}, nil
 }
 
 // NewAtomicWriter creates a temp file in path's directory (creating parent
@@ -181,6 +239,27 @@ func (w *AtomicWriter) Commit() error {
 		return nil
 	}
 	w.done = true
+	if w.exclusive {
+		// The file IS the target (opened O_CREATE|O_EXCL): there is nothing to
+		// rename. Just flush, close, and (optionally) fsync the directory.
+		if !w.skipFSync {
+			if err := w.tmp.Sync(); err != nil {
+				_ = w.tmp.Close()
+				_ = os.Remove(w.tmpName)
+				return err
+			}
+		}
+		if err := w.tmp.Close(); err != nil {
+			_ = os.Remove(w.tmpName)
+			return err
+		}
+		if !w.skipFSync {
+			if err := syncDir(filepath.Dir(w.path)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if !w.skipFSync {
 		if err := w.tmp.Sync(); err != nil {
 			_ = w.tmp.Close()

@@ -179,6 +179,25 @@ func TestResetReuses(t *testing.T) {
 	}
 }
 
+// TestResetDropsPendingSegments pins the stale-output fix: a token enqueued but
+// not yet flushed from the previous round must be discarded on Reset, never
+// emitted together with the next round's output.
+func TestResetDropsPendingSegments(t *testing.T) {
+	var col collector
+	b := NewTokenBatcher(col.add, time.Hour) // timer never fires on its own
+	defer b.Close()
+
+	b.StreamToken("stale")
+	b.Reset() // new round boundary: drop the pending token
+	b.StreamToken("fresh")
+	b.Flush()
+
+	calls := col.all()
+	if len(calls) != 1 || calls[0].text != "fresh" {
+		t.Fatalf("calls = %+v, want only the fresh token", calls)
+	}
+}
+
 func TestConcurrentAccess(t *testing.T) {
 	var col collector
 	b := NewTokenBatcher(col.add, 50*time.Millisecond)

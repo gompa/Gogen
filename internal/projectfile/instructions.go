@@ -2,6 +2,7 @@ package projectfile
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,11 +88,8 @@ func DiscoverInstructions(workingDir string) ([]InstructionFile, error) {
 				return files, nil
 			}
 			p := filepath.Join(dir, name)
-			data, err := os.ReadFile(p)
-			if err != nil {
-				continue
-			}
-			if len(data) > MaxInstructionFileBytes {
+			data, ok := readFileBounded(p, MaxInstructionFileBytes)
+			if !ok {
 				continue
 			}
 			body := strings.TrimSpace(string(data))
@@ -121,6 +119,28 @@ func DiscoverInstructions(workingDir string) ([]InstructionFile, error) {
 		dir = parent
 	}
 	return files, nil
+}
+
+// readFileBounded reads at most max bytes from path, returning ok=false when
+// the file is missing, not a regular file, or larger than max — WITHOUT
+// buffering the whole content. os.Stat rejects the common oversized case and
+// the io.LimitReader caps a file that grew between the stat and the read
+// (REVIEW_FINDINGS #8).
+func readFileBounded(path string, max int64) ([]byte, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() > max {
+		return nil, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil || int64(len(data)) > max {
+		return nil, false
+	}
+	return data, true
 }
 
 // RenderInstructions renders discovered instruction files as markdown

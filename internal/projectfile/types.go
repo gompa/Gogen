@@ -94,6 +94,7 @@ type FileConfig struct {
 	WebApprovalHoldSecs       int                   `yaml:"web_approval_hold_secs"`
 	CommandSandbox            string                `yaml:"command_sandbox"`
 	CommandIdleTimeoutSecs    int                   `yaml:"command_idle_timeout_secs"`
+	CommandMaxDurationSecs    int                   `yaml:"command_max_duration_secs"`
 	PreserveReasoning         string                `yaml:"preserve_reasoning"`
 	Board                     string                `yaml:"board"`
 	BoardMaxItems             int                   `yaml:"board_max_items"`
@@ -130,6 +131,11 @@ type FileConfig struct {
 	StatusDisplayHost         string                `yaml:"status_display_host"`
 	StatusDisplayToken        string                `yaml:"status_display_token"`
 	StatusDisplaySource       string                `yaml:"status_display_source"`
+	// Hub tunnel settings: the persisted on/off switch and the API key the
+	// tunnel dials with (a secret). The hub URL is not a setting
+	// (config.DefaultHubURL; GOGEN_HUB_URL is a developer override).
+	HubEnabled string `yaml:"hub_enabled"`
+	HubKey     string `yaml:"hub_key"`
 	// KeepRecentMessages is the pre-rename spelling of
 	// compact_keep_recent_messages, accepted for back-compat with a
 	// deprecation warning and cleared by parseYAMLFrontMatter after aliasing.
@@ -154,6 +160,11 @@ type FlagOverrides struct {
 	OpenAIURL  string
 	CLIVerbose *bool
 	WebBind    string
+	// Hub is the --hub flag value: the API key the hub tunnel dials with. It
+	// sets the key and turns the tunnel on for this run only (GOGEN_HUB still
+	// wins, like every other flag); the persisted hub_enabled toggle and
+	// hub_key setting decide when it is empty.
+	Hub string
 }
 
 // WriteOptions controls SaveConfig output.

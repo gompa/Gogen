@@ -6,13 +6,50 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"gogen/internal/filelock"
 	"gogen/internal/ioutil"
 	"gogen/internal/spill"
 )
+
+// sessionLockSuffix is the extension of the per-session advisory lock file. It
+// is neither ".json" (session listing) nor ".delta"/".archive.jsonl" (sidecars)
+// so every directory scan ignores it.
+const sessionLockSuffix = ".lock"
+
+// lockSession takes the per-session advisory lock and returns its release
+// func. It serializes a session's full-snapshot write, delta append, delete
+// and snapshot+delta capture across goroutines AND processes, so the main
+// snapshot and its delta file are always read/written as one consistent
+// generation (REVIEW_FINDINGS #2b). The in-process s.mu is NOT held across the
+// (potentially large, lock-free) snapshot write, so it alone cannot exclude a
+// concurrent AppendMessages for the same session; this lock does, while
+// leaving the payload write outside s.mu (List/Info stay unblocked).
+//
+// The lock file lives beside the session files and is never renamed or deleted
+// (filelock contract). id must already be validated by validateSessionID.
+//
+// Lock ordering: acquire this BEFORE s.mu. No path takes a session lock while
+// holding s.mu — the ordering is sessionLock → s.mu → indexLock (mutateIndex).
+func (s *Store) lockSession(workingDir, id string) (func(), error) {
+	// s.dir reads s.globalDir, which is guarded by s.mu; take it briefly to
+	// resolve the directory (never held while waiting for the file lock).
+	s.mu.Lock()
+	dir := s.dir(workingDir)
+	s.mu.Unlock()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	lock, err := filelock.Acquire(filepath.Join(dir, id+sessionLockSuffix))
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = lock.Release() }, nil
+}
 
 // maxCreatedCacheEntries limits the in-memory created-timestamp cache so it
 // cannot grow unboundedly on long-running processes with many sessions.
@@ -88,6 +125,17 @@ func (s *Store) SaveSized(id string, snap SessionSnapshot) (int64, error) {
 		return 0, err
 	}
 
+	// Serialize same-session writers for the whole save (capture → snapshot
+	// write → delta removal → index update), so a concurrent AppendMessages
+	// cannot slip a delta between the unlocked snapshot write and the delta
+	// unlink and have it silently removed (REVIEW_FINDINGS #2b). This lock is
+	// per-session, so saves of different sessions still run in parallel.
+	releaseSession, err := s.lockSession(snap.WorkingDir, id)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseSession()
+
 	// First critical section: resolve the paths and the immutable Created
 	// timestamp from shared state (createdCache, else the index, else a
 	// legacy file decode). Cheap in steady state and free of payload
@@ -118,26 +166,28 @@ func (s *Store) SaveSized(id string, snap SessionSnapshot) (int64, error) {
 		return 0, err
 	}
 	out := file{
-		Version:         version,
-		ID:              id,
-		Created:         created,
-		Updated:         time.Now().UTC(),
-		WorkingDir:      snap.WorkingDir,
-		Model:           snap.Model,
-		ModelProvider:   snap.ModelProvider,
-		Mode:            snap.Mode,
-		ThinkingLevel:   snap.ThinkingLevel,
-		Label:           snap.Label,
-		LabelRenamed:    snap.LabelRenamed,
-		ProjectProfile:  snap.ProjectProfile,
-		Todos:           snap.Todos,
-		Messages:        snap.Messages,
-		Oneshot:         snap.Oneshot,
-		TokenCounts:     snap.TokenCounts,
-		ContextLimit:    snap.ContextLimit,
-		ParentID:        snap.ParentID,
-		SubagentStatus:  snap.SubagentStatus,
-		SubagentSummary: snap.SubagentSummary,
+		Version:              version,
+		ID:                   id,
+		Created:              created,
+		Updated:              time.Now().UTC(),
+		WorkingDir:           snap.WorkingDir,
+		Model:                snap.Model,
+		ModelProvider:        snap.ModelProvider,
+		Mode:                 snap.Mode,
+		ThinkingLevel:        snap.ThinkingLevel,
+		Label:                snap.Label,
+		LabelRenamed:         snap.LabelRenamed,
+		ProjectProfile:       snap.ProjectProfile,
+		Todos:                snap.Todos,
+		Messages:             snap.Messages,
+		Oneshot:              snap.Oneshot,
+		TokenCounts:          snap.TokenCounts,
+		ContextLimit:         snap.ContextLimit,
+		ContextLimitEstimate: snap.ContextLimitEstimate,
+		Usage:                sessionUsagePtr(snap.Usage),
+		ParentID:             snap.ParentID,
+		SubagentStatus:       snap.SubagentStatus,
+		SubagentSummary:      snap.SubagentSummary,
 	}
 	n, err := s.writeSnapshot(path, out)
 	if err != nil {
@@ -393,14 +443,24 @@ func (s *Store) LoadInWorkingDir(workingDir, id string) (SessionSnapshot, error)
 	if !s.enabled {
 		return SessionSnapshot{}, fmt.Errorf("session persistence disabled")
 	}
-	// First critical section: validate, resolve paths, capture raw file
-	// state. The delta is read here too so the main/delta pair is captured
-	// consistently and the merge's mtime comparison sees the same file.
-	s.mu.Lock()
 	if err := validateSessionID(id); err != nil {
-		s.mu.Unlock()
 		return SessionSnapshot{}, err
 	}
+	// Hold the per-session lock across the file-state capture (and the merge)
+	// so a concurrent full save cannot swap the main snapshot + remove the
+	// delta between the two reads. The lock is held across the lock-free
+	// decode too, which only serializes concurrent loads/saves of THIS session.
+	// Lock order: session → s.mu.
+	releaseSession, err := s.lockSession(workingDir, id)
+	if err != nil {
+		return SessionSnapshot{}, err
+	}
+	defer releaseSession()
+
+	// First critical section: resolve paths, capture raw file state. The
+	// delta is read here too so the main/delta pair is captured consistently
+	// and the merge's mtime comparison sees the same file.
+	s.mu.Lock()
 	path := s.path(workingDir, id)
 	if err := ensureUnderSessionsDir(workingDir, path, s.globalDir); err != nil {
 		s.mu.Unlock()
@@ -530,27 +590,40 @@ func (s *Store) LoadInWorkingDir(workingDir, id string) (SessionSnapshot, error)
 						f.TokenCounts = append(f.TokenCounts, snap.TokenCounts...)
 					}
 				}
+				// Only a delta that was actually merged may replace the
+				// snapshot's usage: a rejected delta (stale, diverged, or
+				// dropped after truncation) carries older totals and would
+				// regress the session's persisted lifetime counters.
+				if snap.Usage != nil {
+					f.Usage = snap.Usage
+				}
 			}
 		}
 	}
 
+	var usage SessionUsage
+	if f.Usage != nil {
+		usage = *f.Usage
+	}
 	return SessionSnapshot{
-		WorkingDir:      f.WorkingDir,
-		Model:           f.Model,
-		ModelProvider:   f.ModelProvider,
-		Mode:            f.Mode,
-		ThinkingLevel:   f.ThinkingLevel,
-		Oneshot:         f.Oneshot,
-		Label:           f.Label,
-		LabelRenamed:    f.LabelRenamed,
-		ProjectProfile:  f.ProjectProfile,
-		Todos:           f.Todos,
-		Messages:        f.Messages,
-		TokenCounts:     f.TokenCounts,
-		ContextLimit:    f.ContextLimit,
-		ParentID:        f.ParentID,
-		SubagentStatus:  f.SubagentStatus,
-		SubagentSummary: f.SubagentSummary,
+		WorkingDir:           f.WorkingDir,
+		Model:                f.Model,
+		ModelProvider:        f.ModelProvider,
+		Mode:                 f.Mode,
+		ThinkingLevel:        f.ThinkingLevel,
+		Oneshot:              f.Oneshot,
+		Label:                f.Label,
+		LabelRenamed:         f.LabelRenamed,
+		ProjectProfile:       f.ProjectProfile,
+		Todos:                f.Todos,
+		Messages:             f.Messages,
+		TokenCounts:          f.TokenCounts,
+		ContextLimit:         f.ContextLimit,
+		ContextLimitEstimate: f.ContextLimitEstimate,
+		Usage:                usage,
+		ParentID:             f.ParentID,
+		SubagentStatus:       f.SubagentStatus,
+		SubagentSummary:      f.SubagentSummary,
 	}, nil
 }
 
@@ -566,11 +639,19 @@ func (s *Store) AppendMessages(id string, snap SessionSnapshot, totalMsgCount in
 	if !s.enabled || id == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
+	// Hold the per-session lock across the whole delta write so it cannot
+	// interleave with a concurrent full snapshot save (which writes main and
+	// removes the delta under the same lock). Lock order: session → s.mu.
+	releaseSession, err := s.lockSession(snap.WorkingDir, id)
+	if err != nil {
+		return err
+	}
+	defer releaseSession()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// A delta without its base snapshot is unloadable: LoadInWorkingDir
 	// fails on the missing main file before it ever looks at the delta, so
 	// writing one would only leave an orphan sidecar behind (the accepted
@@ -593,6 +674,7 @@ func (s *Store) AppendMessages(id string, snap SessionSnapshot, totalMsgCount in
 	df := deltaFile{
 		Messages:    snap.Messages,
 		TokenCounts: snap.TokenCounts,
+		Usage:       sessionUsagePtr(snap.Usage),
 	}
 	df.BaseCount = totalMsgCount - len(snap.Messages)
 	if df.BaseCount < 0 {
@@ -617,6 +699,15 @@ func (s *Store) AppendMessages(id string, snap SessionSnapshot, totalMsgCount in
 	return nil
 }
 
+// sessionUsagePtr returns a pointer for the JSON file (nil when zero so the
+// field is omitted from old/minimal snapshots).
+func sessionUsagePtr(u SessionUsage) *SessionUsage {
+	if u.IsZero() {
+		return nil
+	}
+	return &u
+}
+
 // Delete removes a saved session file, its delta, archive, index entry,
 // and any nested (subagent) children. A session that exists only in memory
 // — a /new pane that was never used is not persisted on quit (see Save's
@@ -629,11 +720,18 @@ func (s *Store) Delete(workingDir, id string) error {
 	if !s.enabled {
 		return fmt.Errorf("session persistence disabled")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
+	// Serialize with a concurrent full save / delta append of the same
+	// session so the removal cannot race the snapshot/delta pair.
+	releaseSession, err := s.lockSession(workingDir, id)
+	if err != nil {
+		return err
+	}
+	defer releaseSession()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.deleteSessionFile(workingDir, id); err != nil {
 		return err
 	}

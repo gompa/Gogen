@@ -118,6 +118,16 @@ func (b *TokenBatcher) Close() {
 func (b *TokenBatcher) Reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Discard any segments left pending from the previous round and stop its
+	// timer: only clearing `closed` let a stale token be emitted with the next
+	// round (REVIEW_FINDINGS additional issues). Handlers call Reset at a round
+	// boundary without first flushing, so leftover output is intentionally
+	// dropped here rather than leaked into the new round.
+	b.segs = nil
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
 	b.closed = false
 }
 

@@ -113,6 +113,7 @@ type configYAML struct {
 	CommandApproval           string  `yaml:"command_approval,omitempty"`
 	CommandSandbox            string  `yaml:"command_sandbox,omitempty"`
 	CommandIdleTimeoutSecs    int     `yaml:"command_idle_timeout_secs,omitempty"`
+	CommandMaxDurationSecs    int     `yaml:"command_max_duration_secs,omitempty"`
 	TreeSitter                string  `yaml:"treesitter"`
 	TreeSitterLangs           string  `yaml:"treesitter_langs,omitempty"`
 	TestCommand               string  `yaml:"test_command,omitempty"`
@@ -160,16 +161,20 @@ type configYAML struct {
 	StatusDisplayHost       string `yaml:"status_display_host,omitempty"`
 	StatusDisplayToken      string `yaml:"status_display_token,omitempty"`
 	StatusDisplaySource     string `yaml:"status_display_source,omitempty"`
-	OutputSpill             string `yaml:"output_spill,omitempty"`
-	SessionMaxCount         int    `yaml:"session_max_count,omitempty"`
-	SessionMaxAgeDays       int    `yaml:"session_max_age_days,omitempty"`
-	WebMaxActiveSessions    int    `yaml:"web_max_active_sessions,omitempty"`
-	WebApprovalHoldSecs     int    `yaml:"web_approval_hold_secs,omitempty"`
-	WebBind                 string `yaml:"web_bind,omitempty"`
-	WebAllowedOrigins       string `yaml:"web_allowed_origins,omitempty"`
-	WebAuthToken            string `yaml:"web_auth_token,omitempty"`
-	WebTLSCertFile          string `yaml:"web_tls_cert_file,omitempty"`
-	WebTLSKeyFile           string `yaml:"web_tls_key_file,omitempty"`
+	// The hub tunnel: the key is a secret (written only with
+	// --save-config-secrets); hub_enabled omits its empty (off) state.
+	HubEnabled           string `yaml:"hub_enabled,omitempty"`
+	HubKey               string `yaml:"hub_key,omitempty"`
+	OutputSpill          string `yaml:"output_spill,omitempty"`
+	SessionMaxCount      int    `yaml:"session_max_count,omitempty"`
+	SessionMaxAgeDays    int    `yaml:"session_max_age_days,omitempty"`
+	WebMaxActiveSessions int    `yaml:"web_max_active_sessions,omitempty"`
+	WebApprovalHoldSecs  int    `yaml:"web_approval_hold_secs,omitempty"`
+	WebBind              string `yaml:"web_bind,omitempty"`
+	WebAllowedOrigins    string `yaml:"web_allowed_origins,omitempty"`
+	WebAuthToken         string `yaml:"web_auth_token,omitempty"`
+	WebTLSCertFile       string `yaml:"web_tls_cert_file,omitempty"`
+	WebTLSKeyFile        string `yaml:"web_tls_key_file,omitempty"`
 	// The web content group (fetch/search) is read from the file and settable
 	// from the settings modal, and used to be MISSING here: a save rewrote the
 	// config without those keys, silently erasing the user's choices (and the

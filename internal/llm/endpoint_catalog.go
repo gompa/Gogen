@@ -196,21 +196,35 @@ func (c *EndpointCatalog) takeSeqLocked() uint64 {
 	return c.nextSeq
 }
 
-// evictOldestLocked drops the entry loaded (or failed) longest ago — the
-// smallest seq — skipping keepKey and any entry with a fetch in flight: its
-// waiters hold the load, and evicting it would strand them. Caller holds c.mu.
+// evictOldestLocked drops one entry to make room for keepKey, enforcing a HARD
+// cap. It prefers the idle entry settled longest ago (smallest seq); if every
+// other entry has a fetch in flight, it evicts the oldest in-flight one anyway
+// so admission can never exceed maxEndpointCatalogEntries (REVIEW_FINDINGS
+// additional issues). Evicting an in-flight entry does NOT strand its waiters:
+// they already hold the load channel and still receive the result; only
+// load-sharing for that key is lost (a later call starts a fresh fetch).
+// Caller holds c.mu.
 func (c *EndpointCatalog) evictOldestLocked(keepKey string) {
-	oldestKey := ""
-	var oldestSeq uint64
+	idleKey := ""
+	var idleSeq uint64
+	anyKey := ""
+	var anySeq uint64
 	for k, cand := range c.entries {
-		if k == keepKey || cand.inflight != nil {
+		if k == keepKey {
 			continue
 		}
-		if oldestKey == "" || cand.seq < oldestSeq {
-			oldestKey, oldestSeq = k, cand.seq
+		if anyKey == "" || cand.seq < anySeq {
+			anyKey, anySeq = k, cand.seq
+		}
+		if cand.inflight == nil && (idleKey == "" || cand.seq < idleSeq) {
+			idleKey, idleSeq = k, cand.seq
 		}
 	}
-	if oldestKey != "" {
-		delete(c.entries, oldestKey)
+	if idleKey != "" {
+		delete(c.entries, idleKey)
+		return
+	}
+	if anyKey != "" {
+		delete(c.entries, anyKey)
 	}
 }

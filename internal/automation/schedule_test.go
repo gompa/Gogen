@@ -338,6 +338,9 @@ func TestParseWeekdaysTable(t *testing.T) {
 		{"negative", "-1", nil, true},
 		{"empty", "", nil, true},
 		{"garbage", "mon", nil, true},
+		{"trailing junk", "1abc", nil, true},
+		{"decimal", "1.5", nil, true},
+		{"hex spelling", "0x2", nil, true},
 	}
 	for _, tc := range cases {
 		tc := tc

@@ -6,10 +6,45 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gogen/internal/config"
 	"gogen/internal/onoff"
 )
+
+// ConfigFromFile returns the config the project file alone describes: its
+// stored values over the built-in defaults, with no environment variables and
+// no CLI flags. A persist that stores one new value (--hub <api-key>) writes
+// this instead of Merge's result, so the run's environment (an
+// OPENAI_API_KEY, say) and its command line (--host, --url) are never baked
+// into the file.
+func ConfigFromFile(pf *ProjectFile) *config.Config {
+	def := config.Defaults()
+	var file FileConfig
+	if pf != nil {
+		file = pf.Config
+	}
+	// The same legacy rule as Merge, minus the environment probe: a file that
+	// stores budgets keeps the manual mode (a GOGEN_CONTEXT_LIMIT that only
+	// existed in this run's environment is not the file's business).
+	if (pf != nil && pf.HasConfig) || file.ContextLimit != 0 || contextPins(&file) != "" {
+		def.ContextManagement = config.ContextManagementManual
+	}
+	cfg := &config.Config{}
+	applySettingsTable(cfg, &file, &def, fileOnlySettings())
+	return cfg
+}
+
+// fileOnlySettings is the settings table with every env key blanked, so
+// applySettingsTable reads no environment variables. Built once.
+var fileOnlySettings = sync.OnceValue(func() []setting {
+	out := make([]setting, len(settings))
+	for i, s := range settings {
+		s.env = ""
+		out[i] = s
+	}
+	return out
+})
 
 // Merge builds the effective runtime config: env > flags > file > defaults.
 // CLI flag overrides (FlagOverrides) are applied only when the corresponding
@@ -53,8 +88,45 @@ func Merge(pf *ProjectFile, flags FlagOverrides) *config.Config {
 			cfg.WebBind = flags.WebBind
 		}
 	}
+	// Hub override: --hub <api-key> / GOGEN_HUB=<api-key> supplies the key and
+	// turns the tunnel on for this run; a bare --hub / GOGEN_HUB=1 turns it on
+	// with the key already stored; an off spelling turns it off for this run.
+	// The override is recorded separately from the persisted hub_enabled value
+	// — the settings toggle greys out while a flag owns the switch, and a
+	// run's command line must never be written back to the file. env > flag,
+	// matching every other override in Merge.
+	//
+	// GOGEN_HUB is classified here rather than through the settings table's
+	// plain env copy: it is tri-valued (a key, a bare on marker, or off), so
+	// GOGEN_HUB=1 must not land in hub_key as the key "1".
+	hubValue, hubGiven := "", false
+	if v, ok := os.LookupEnv("GOGEN_HUB"); ok && strings.TrimSpace(v) != "" {
+		hubValue, hubGiven = strings.TrimSpace(v), true
+	} else if raw := strings.TrimSpace(flags.Hub); raw != "" {
+		hubValue, hubGiven = raw, true
+	}
+	if hubGiven {
+		if config.HubValueIsKey(hubValue) {
+			cfg.HubKey = hubValue
+			cfg.HubForced = boolOnOff(true)
+		} else {
+			// Bare (1/true/on/yes) or an off spelling: no key travels, so the
+			// stored key (or none at all) stays in force.
+			on, ok := onoff.Parse(hubValue)
+			cfg.HubForced = boolOnOff(!ok || on)
+		}
+	}
 
 	return cfg
+}
+
+// boolOnOff renders a boolean in the config-WS "on"/"off" spelling used by
+// every on/off setting.
+func boolOnOff(v bool) string {
+	if v {
+		return "on"
+	}
+	return "off"
 }
 
 func envSet(key string) bool {
@@ -243,6 +315,9 @@ func cloneStringMap(in map[string]string) map[string]string {
 }
 
 func envInt(envKey string, def int) (int, bool) {
+	if envKey == "" {
+		return 0, false
+	}
 	v, ok := os.LookupEnv(envKey)
 	if !ok {
 		return 0, false
@@ -255,6 +330,9 @@ func envInt(envKey string, def int) (int, bool) {
 }
 
 func envFloat(envKey string, def float64) (float64, bool) {
+	if envKey == "" {
+		return 0, false
+	}
 	v, ok := os.LookupEnv(envKey)
 	if !ok {
 		return 0, false
@@ -267,6 +345,9 @@ func envFloat(envKey string, def float64) (float64, bool) {
 }
 
 func envBool(envKey string, def bool) (bool, bool) {
+	if envKey == "" {
+		return false, false
+	}
 	v, ok := os.LookupEnv(envKey)
 	if !ok {
 		return false, false
@@ -282,8 +363,10 @@ func envBool(envKey string, def bool) (bool, bool) {
 // mergeString returns the env value when set, the file value when non-empty,
 // or the default.
 func mergeString(envKey string, fileVal, def string) string {
-	if v, ok := os.LookupEnv(envKey); ok {
-		return v
+	if envKey != "" {
+		if v, ok := os.LookupEnv(envKey); ok {
+			return v
+		}
 	}
 	if fileVal != "" {
 		return fileVal

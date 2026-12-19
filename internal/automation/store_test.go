@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -864,5 +865,105 @@ func TestReadersSeeAnotherInstancesWrites(t *testing.T) {
 	}
 	if got := host.List(); len(got) != 0 {
 		t.Fatalf("host List after cli Delete = %+v, want empty", got)
+	}
+}
+
+// TestClaimDueAbortsWhenAdvanceSaveFails pins the advance commit point: when
+// the advanced next_run_at cannot be persisted, ClaimDue must not return the
+// claims (firing them would repeat the occurrence on a later sweep after the
+// stale disk row is re-read) and the in-memory rows and missed-run history
+// must roll back to match disk. Once persistence recovers, the occurrence
+// fires (or is recorded missed) exactly once.
+func TestClaimDueAbortsWhenAdvanceSaveFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory write permissions do not block atomic writes on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permissions")
+	}
+
+	cases := []struct {
+		name                 string
+		dueOffset            time.Duration // due time relative to the sweep clock
+		wantClaimsOnRecovery int
+		wantMissedRuns       int
+	}{
+		{name: "due claim aborted", dueOffset: 0, wantClaimsOnRecovery: 1, wantMissedRuns: 0},
+		{name: "missed run aborted", dueOffset: -48 * time.Hour, wantClaimsOnRecovery: 0, wantMissedRuns: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, cursor := newTestStore(t)
+			dir := st.dir
+			a := dueDaily(st, cursor.t)
+			wantNext := cursor.t
+			if tc.dueOffset != 0 {
+				wantNext = cursor.t.Add(tc.dueOffset)
+				setStoredNextRun(t, st, a.ID, wantNext)
+			}
+			// The lock file must exist before the directory loses write
+			// permission: Acquire opens the existing file and only needs
+			// directory write access to create it.
+			f, err := os.OpenFile(filepath.Join(dir, LockFile), os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			if err := os.WriteFile(filepath.Join(dir, "write-probe"), []byte("x"), 0o600); err == nil {
+				t.Skip("directory remains writable (root or permission enforcement disabled)")
+			}
+			// Verify the store can still take its lock (read-only dir must not
+			// short-circuit ClaimDue before the save step this test targets).
+			lock, err := st.lockStore()
+			if err != nil {
+				t.Skipf("store lock cannot be opened in a read-only directory: %v", err)
+			}
+			_ = lock.Release()
+
+			if claims := st.ClaimDue(cursor.t, DefaultCatchupWindow); len(claims) != 0 {
+				t.Fatalf("failed advance save returned %d claim(s), want 0", len(claims))
+			}
+			got, ok := st.Get(a.ID)
+			if !ok {
+				t.Fatal("automation missing after failed claim")
+			}
+			if got.NextRunAt == nil || !got.NextRunAt.Equal(wantNext) {
+				t.Fatalf("next_run_at after failed claim = %v, want %v (must roll back)", got.NextRunAt, wantNext)
+			}
+			if got.LastRunStatus == RunMissed || got.LastRunAt != nil {
+				t.Fatalf("missed-run mirror after failed claim = (%v, %q), want cleared (must roll back)", got.LastRunAt, got.LastRunStatus)
+			}
+			if runs := st.Runs(a.ID); len(runs) != 0 {
+				t.Fatalf("failed claim left %d in-memory run(s), want 0 (must roll back): %+v", len(runs), runs)
+			}
+
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			claims := st.ClaimDue(cursor.t, DefaultCatchupWindow)
+			if len(claims) != tc.wantClaimsOnRecovery {
+				t.Fatalf("claims after recovery = %d, want %d", len(claims), tc.wantClaimsOnRecovery)
+			}
+			if tc.wantClaimsOnRecovery == 1 && claims[0].Automation.ID != a.ID {
+				t.Fatalf("recovered claim id = %s, want %s", claims[0].Automation.ID, a.ID)
+			}
+			runs := st.Runs(a.ID)
+			if len(runs) != tc.wantMissedRuns {
+				t.Fatalf("run history after recovery = %d, want %d: %+v", len(runs), tc.wantMissedRuns, runs)
+			}
+			if tc.wantMissedRuns == 1 && runs[0].Status != RunMissed {
+				t.Fatalf("recovered run status = %q, want missed", runs[0].Status)
+			}
+			if again := st.ClaimDue(cursor.t, DefaultCatchupWindow); len(again) != 0 {
+				t.Fatalf("recovered automation claimed again: %+v", again)
+			}
+		})
 	}
 }

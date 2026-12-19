@@ -122,3 +122,44 @@ func TestEmbedClientHasAGenerousTimeout(t *testing.T) {
 		t.Fatalf("embedHTTP.Timeout = %v, want a whole number of minutes (the value is documented in minutes)", embedHTTP.Timeout)
 	}
 }
+
+// TestPostJSONValidationNamesTheOperation pins the error nouns of the shared
+// helper: the embeddings endpoint path is /embeddings while its validation
+// errors say "embedding" (the wording before the helper existed), and rerank
+// says "rerank" everywhere.
+func TestPostJSONValidationNamesTheOperation(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		call func() error
+		want string
+	}{
+		{"embeddings model", func() error {
+			_, err := PostEmbeddings(ctx, "http://127.0.0.1:1", "k", "", []string{"x"})
+			return err
+		}, "embedding model is empty"},
+		{"embeddings endpoint", func() error {
+			_, err := PostEmbeddings(ctx, "  ", "k", "m", []string{"x"})
+			return err
+		}, "embedding endpoint is empty"},
+		{"rerank model", func() error {
+			_, err := PostRerank(ctx, "http://127.0.0.1:1", "k", "", "q", []string{"d"})
+			return err
+		}, "rerank model is empty"},
+		{"rerank endpoint", func() error {
+			_, err := PostRerank(ctx, "", "k", "m", "q", []string{"d"})
+			return err
+		}, "rerank endpoint is empty"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			if err == nil {
+				t.Fatalf("expected an error")
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("error = %q, want %q", err.Error(), tc.want)
+			}
+		})
+	}
+}

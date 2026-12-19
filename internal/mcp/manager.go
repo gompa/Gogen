@@ -259,6 +259,9 @@ func startClient(s config.MCPServerConfig) (*Client, error) {
 	for k, v := range s.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
+	// Own process group so Close can terminate the whole tree the launcher
+	// spawns, not just the direct child (REVIEW_FINDINGS #4b).
+	setMCPProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -558,7 +561,44 @@ func base64DecodedLen(data string) int {
 	return n
 }
 
+// mcpNotifyWriteTimeout bounds a notification write (notifications/initialized
+// and friends) so a server that stopped draining its stdin cannot hang the
+// writer indefinitely.
+const mcpNotifyWriteTimeout = 5 * time.Second
+
+// mcpCancelNotifyTimeout bounds the best-effort notifications/cancelled write
+// sent after a call's context is already done: it must not add a long stall to
+// returning the timeout.
+const mcpCancelNotifyTimeout = time.Second
+
+// writeFrame writes one newline-terminated JSON-RPC line to the server's stdin
+// under writeMu, bounded by deadline (zero = no deadline). The stdin pipe is an
+// *os.File that supports write deadlines; setting one keeps a write that blocks
+// because the server stopped reading (a full pipe) from outliving the call
+// context, which only got a chance to fire after the write returned
+// (REVIEW_FINDINGS #4a). The deadline is cleared afterwards so no stale timeout
+// lingers on the next write.
+func (c *Client) writeFrame(deadline time.Time, data []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if f, ok := c.stdin.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		if !deadline.IsZero() {
+			_ = f.SetWriteDeadline(deadline)
+		}
+		defer func() { _ = f.SetWriteDeadline(time.Time{}) }()
+	}
+	_, err := c.stdin.Write(data)
+	return err
+}
+
+// notify writes a JSON-RPC notification, bounded by mcpNotifyWriteTimeout so a
+// wedged server cannot block the caller forever.
 func (c *Client) notify(method string, params any) error {
+	return c.notifyBefore(time.Now().Add(mcpNotifyWriteTimeout), method, params)
+}
+
+// notifyBefore is notify with an explicit write deadline.
+func (c *Client) notifyBefore(deadline time.Time, method string, params any) error {
 	select {
 	case <-c.closed:
 		return fmt.Errorf("mcp client closed")
@@ -569,10 +609,7 @@ func (c *Client) notify(method string, params any) error {
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_, err = c.stdin.Write(append(data, '\n'))
-	return err
+	return c.writeFrame(deadline, append(data, '\n'))
 }
 
 // withCallTimeout bounds an MCP request with the client's default call
@@ -620,10 +657,12 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	if err != nil {
 		return nil, err
 	}
-	c.writeMu.Lock()
-	_, err = c.stdin.Write(append(data, '\n'))
-	c.writeMu.Unlock()
-	if err != nil {
+	// Bound the request write by the call context's deadline: writing the
+	// request used to happen synchronously before the timeout select, so a
+	// server that stopped reading stdin could block here forever and the call
+	// timeout would never get a chance to fire (REVIEW_FINDINGS #4a).
+	deadline, _ := ctx.Deadline()
+	if err := c.writeFrame(deadline, append(data, '\n')); err != nil {
 		return nil, err
 	}
 
@@ -631,8 +670,10 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	case <-ctx.Done():
 		// The server is still inside the call. Tell it to stop. The VS Code
 		// bridge closes its path-approval dialog when this arrives. A server
-		// that ignores the notification is unchanged.
-		_ = c.notify("notifications/cancelled", cancelledParams{
+		// that ignores the notification is unchanged. The notification write is
+		// bounded on its own (the call context is already done) so a wedged
+		// server cannot stall the return.
+		_ = c.notifyBefore(time.Now().Add(mcpCancelNotifyTimeout), "notifications/cancelled", cancelledParams{
 			RequestID: id,
 			Reason:    "cancelled",
 		})
@@ -654,16 +695,26 @@ func (c *Client) Close() error {
 		if c.stdin != nil {
 			_ = c.stdin.Close()
 		}
+		// Kill the whole process tree (own group on Unix, taskkill /T on
+		// Windows), not just the direct child: a launcher such as npx forks the
+		// real server, which used to be orphaned (REVIEW_FINDINGS #4b).
+		if c.cmd != nil {
+			killMCPProcessTree(c.cmd)
+		}
+		// Join the reader BEFORE cmd.Wait: Cmd.Wait closes the stdout pipe, and
+		// the documented contract is not to call it while reads are still in
+		// flight. Killing the tree closes the child's stdout, so the scanner
+		// reaches EOF and exits promptly.
+		<-c.readerDone
+		// Use Cmd.Wait (not Process.Wait) to reap the child and release the
+		// exec.Cmd's internal resources — including the stderr-discard copy
+		// goroutine and the parent pipe ends — for the whole lifecycle.
+		if c.cmd != nil {
+			_ = c.cmd.Wait()
+		}
 		if c.stdout != nil {
 			_ = c.stdout.Close()
 		}
-		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-			_, _ = c.cmd.Process.Wait()
-		}
-		// Wait for the reader to exit before touching pending under mu, so we
-		// never contend with readLoop.failPending on the same mutex.
-		<-c.readerDone
 		c.failPending(fmt.Errorf("mcp client closed"))
 	})
 	return nil
