@@ -92,9 +92,14 @@ func (s *Server) pushConfigForAgent(a *agent.Agent) {
 		return
 	}
 	if rt, ok := s.registry.get(a.SessionID); ok && rt.clientCount() > 0 {
+		// Serialize config selection with every other config emitter and
+		// build from the current agent state while holding configMu, so a
+		// slow earlier frame cannot land after a newer one.
+		rt.configMu.Lock()
 		msg := agentConfigMsg(context.Background(), rt)
 		s.decorateConfig(&msg)
 		rt.broadcast(msg)
+		rt.configMu.Unlock()
 	}
 }
 
@@ -154,17 +159,18 @@ func agentConfigMsg(ctx context.Context, rt *sessionRuntime) WSMessage {
 // case is not cosmetic — the model's tool list follows the SERVER's mode, and
 // a stale picker makes clicking the mode the user believes is active a no-op
 // (see wsHandleSetMode).
-func echoConfigOffLoop(rt *sessionRuntime, ws *wsConn, ctx context.Context, a *agent.Agent, cfg *WSMessage) {
-	echoConfigReply(rt, ws, ctx, a, cfg, nil, false)
+func (s *Server) echoConfigOffLoop(rt *sessionRuntime, ws *wsConn, ctx context.Context, a *agent.Agent) {
+	s.echoConfigReply(rt, ws, ctx, a, true, nil, false)
 }
 
 // echoConfigReply is the one "finish a config-changing operation" path: off
-// the read loop it applies the context stats to cfg, writes it to the acting
-// connection, broadcasts it to the session's other clients, and finally writes
-// reply (when non-nil) on the acting connection.
+// the read loop it builds the config frame from the CURRENT agent state under
+// the session's configMu, writes it to the acting connection, broadcasts it to
+// the session's other clients, and finally writes reply (when non-nil) on the
+// acting connection.
 //
-// cfg may be nil, which skips the config frame (a failed model selection
-// changes nothing and must not pay for a tokenization pass). reply carries the
+// sendConfig=false skips the config frame (a failed model selection changes
+// nothing and must not pay for a tokenization pass). reply carries the
 // command's textual answer, so it is written from the SAME goroutine after the
 // config frame — the send queue is FIFO, so the client sees state before text.
 // stampReply copies the post-stats model identity and usage counters into
@@ -178,19 +184,26 @@ func echoConfigOffLoop(rt *sessionRuntime, ws *wsConn, ctx context.Context, a *a
 // acting connection while the picker handlers updated every attached client,
 // leaving a second tab on a stale picker (see echoConfigOffLoop for why that
 // matters for mode).
-func echoConfigReply(rt *sessionRuntime, ws *wsConn, ctx context.Context, a *agent.Agent, cfg *WSMessage, reply *WSMessage, stampReply bool) {
+func (s *Server) echoConfigReply(rt *sessionRuntime, ws *wsConn, ctx context.Context, a *agent.Agent, sendConfig bool, reply *WSMessage, stampReply bool) {
 	go func() {
-		if cfg != nil {
+		if sendConfig && rt != nil {
+			rt.configMu.Lock()
+			defer rt.configMu.Unlock()
+		}
+		if sendConfig {
+			cfg := agentConfigMsgBasic(a)
+			fillModelPricing(a, &cfg)
+			s.decorateConfig(&cfg)
 			accum := a.SnapshotUsageAccum()
 			stats := a.ContextStats(ctx)
-			applyContextStats(cfg, stats, &accum)
+			applyContextStats(&cfg, stats, &accum)
 			if stampReply && reply != nil {
 				reply.Model = cfg.Model
 				applyContextStats(reply, stats, &accum)
 			}
-			_ = ws.writeJSON(*cfg)
+			_ = ws.writeJSON(cfg)
 			if rt != nil {
-				rt.broadcastExcept(ws, *cfg)
+				rt.broadcastExcept(ws, cfg)
 			}
 		}
 		if reply != nil {
@@ -221,15 +234,9 @@ func (s *Server) withTurnConfig(rt *sessionRuntime, ws *wsConn, ctx context.Cont
 	}
 	a := rt.agent
 	changed, err = mutate(a)
-	var cfg WSMessage
-	if err == nil && changed {
-		cfg = agentConfigMsgBasic(a)
-		fillModelPricing(a, &cfg)
-		s.decorateConfig(&cfg)
-	}
 	rt.releaseTurn()
 	if err == nil && changed {
-		echoConfigOffLoop(rt, ws, ctx, a, &cfg)
+		s.echoConfigOffLoop(rt, ws, ctx, a)
 	}
 	return true, changed, err
 }
@@ -561,6 +568,11 @@ func (s *Server) decorateConfig(msg *WSMessage) {
 	msg.SubagentMaxConcurrent = s.ws.GetSubagentMaxConcurrent()
 	msg.MCPServers = s.mcpEntries()
 	msg.RestartRequired = s.restartPendingFields()
+	// The hub tunnel's live state travels on every config push, so the
+	// settings tab and the status badge converge without polling
+	// (CONCENTRATOR_PLAN.md §1.2, §1.3).
+	st := s.ConcentratorStatusSnapshot()
+	msg.Hub = &st
 }
 
 // providerEntries projects the registered provider list for the client: the

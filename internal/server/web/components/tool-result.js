@@ -13,7 +13,7 @@
 //   deps.copyTextToClipboard(text)  — Promise<boolean> clipboard write
 //   deps.isReplaying()              — true while a history replay is
 //                                     rebuilding the pane (colorize defers)
-import { colorizeElement } from '/editor.js';
+import { colorizeElement } from '../editor.js';
 
 let deps = null;
 

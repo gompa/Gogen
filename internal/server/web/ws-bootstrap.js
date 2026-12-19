@@ -32,10 +32,17 @@
     // other way around, app.js has already opened its own socket — opening a
     // second one here would leave an attached server connection nobody adopts.
     if (window.__gogenWSOwned || window.__gogenEarlyWS) return;
+    // Resolve against the document, not the origin root: the UI also runs
+    // under a path prefix (homebase /i/<id>/), where /ws would miss the
+    // instance. Must match app.js's wsURL.
+    const wsURL = (rel) => {
+        const u = new URL(rel, document.baseURI);
+        u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        return u.href;
+    };
     let sock;
     try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        sock = new WebSocket(`${proto}//${window.location.host}/ws`);
+        sock = new WebSocket(wsURL('ws'));
     } catch (err) {
         return; // app.js's connect() is the fallback
     }

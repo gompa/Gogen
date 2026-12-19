@@ -25,22 +25,22 @@
             openModal,
             closeModal,
             escapeHtml,
-        } from '/editor.js';
+        } from './editor.js';
         // Shared UI components (see web/components/): the generic anchored
         // popover shell and the model + reasoning-effort picker rendering
         // used by the toolbar, the settings subagent picker and the board
         // "Start agent" popover.
-        import { createPopover } from '/components/popover.js';
-        import { icon } from '/components/icons.js';
+        import { createPopover } from './components/popover.js';
+        import { icon } from './components/icons.js';
         // Safe localStorage wrappers (see storage.js): sidebar widths are
         // persisted per target; a storage-blocked browser must not throw.
-        import { storageGet, storageSet } from '/components/storage.js';
+        import { storageGet, storageSet } from './components/storage.js';
         import {
             createModelThinkingPicker,
             createThinkingChips,
             formatTokenCount,
             renderModelList,
-        } from '/components/model-picker.js';
+        } from './components/model-picker.js';
         import {
             boardTabVisible,
             handleBoardState,
@@ -48,7 +48,7 @@
             refreshBoardStartPicker,
             renderBoard,
             requestBoardState,
-        } from '/components/board.js';
+        } from './components/board.js';
         import {
             automationsPaneVisible,
             handleAutomationsRuns,
@@ -56,14 +56,14 @@
             initAutomations,
             renderAutomations,
             requestAutomationsState,
-        } from '/components/automations.js';
+        } from './components/automations.js';
         import {
             appendTocDot,
             hideTocTooltip,
             initToc,
             rebuildToc,
             updateTocActive,
-        } from '/components/toc.js';
+        } from './components/toc.js';
         // Chat auto-scroll / follow system (components/scroll.js): sticky
         // stick-to-bottom state, the jump button, unpin gestures, re-pin
         // machinery and smartScroll. Owns the stickToBottom /
@@ -84,11 +84,11 @@
             smartScroll,
             unpinFromBottom,
             updateScrollBottomBtn,
-        } from '/components/scroll.js';
+        } from './components/scroll.js';
         // Off-screen paint skip that preserves the real scroll geometry
         // (components/paint-skip.js): measures a finalized transcript item's
         // real height once, then lets content-visibility: auto skip it.
-        import { enablePaintSkip } from '/components/paint-skip.js';
+        import { enablePaintSkip } from './components/paint-skip.js';
         import {
             USER_TERM_ID,
             initTerminal,
@@ -105,7 +105,7 @@
             terminalUserExited,
             terminalUserOpened,
             terminalWrite,
-        } from '/components/terminal.js';
+        } from './components/terminal.js';
         // Sidebar session list (components/sessions.js): unified open-pane +
         // saved-session rows, the delete confirm modal, resume/export.
         import {
@@ -119,7 +119,7 @@
             resumeSession,
             setLastSessions,
             updateCurrentSessionLabel,
-        } from '/components/sessions.js';
+        } from './components/sessions.js';
         // Settings modal + all persisted preferences (components/settings.js):
         // tabbed overlay, server-backed feature/runtime config, MCP test
         // flow, providers list, theme, editor preferences, notifications,
@@ -147,7 +147,7 @@
             setNotificationPref,
             showMCPTest,
             showProviderTest,
-        } from '/components/settings.js';
+        } from './components/settings.js';
         // Status-display relay (components/status-display.js): in
         // `status_display: browser` mode the server builds the rows and
         // sends them over the chat socket; this browser POSTs them to the
@@ -156,7 +156,7 @@
         import {
             applyStatusDisplayConfig,
             handleStatusDisplayFrame,
-        } from '/components/status-display.js';
+        } from './components/status-display.js';
         // Command palette (components/palette.js): the Ctrl+K overlay,
         // fuzzy filtering and keyboard navigation. app.js keeps the
         // command catalog and the global shortcuts, and hands the
@@ -166,7 +166,7 @@
             initPalette,
             isPaletteOpen,
             openPalette,
-        } from '/components/palette.js';
+        } from './components/palette.js';
         // Delete-approval queue + confirm modal (components/delete-approval.js):
         // owns the pendingDeleteApprovals queue; app.js keeps the ws dispatch
         // (delete_approval) and forwards payloads to showDeleteApproval.
@@ -174,7 +174,7 @@
             initDeleteApproval,
             showDeleteApproval,
             showCommandApproval,
-        } from '/components/delete-approval.js';
+        } from './components/delete-approval.js';
         // Composer input helpers (components/composer.js): the slash-command
         // suggest box and the attachment flow (file picker, paste,
         // drag-and-drop). The send path (sendMessage) stays here; app.js
@@ -191,7 +191,7 @@
             initComposer,
             slashKeydown,
             updateSlashSuggest,
-        } from '/components/composer.js';
+        } from './components/composer.js';
         // Markdown rendering pipeline (components/markdown.js): the
         // text→sanitized-HTML renderer, code-block copy buttons, the
         // @path:line linkifier, the single-shot full render and the
@@ -201,7 +201,7 @@
             msgBody,
             setMessageMarkdown,
             renderStreamMarkdown,
-        } from '/components/markdown.js';
+        } from './components/markdown.js';
         // Tool-result rendering (components/tool-result.js): the expandable
         // result body, the deferred-during-replay colorize queue, and the
         // compact tool-args formatters. The tool-card DOM + streaming state
@@ -213,8 +213,8 @@
             formatArgsCompact,
             initToolResult,
             readFilePathFromArgs,
-        } from '/components/tool-result.js';
-        import { marked } from '/vendor/marked.esm.js';
+        } from './components/tool-result.js';
+        import { marked } from './vendor/marked.esm.js';
 
         marked.use({
             gfm: true,
@@ -914,7 +914,55 @@
                 (m.provider || 'default') === (pane.modelProvider || 'default'))?.contextLimit || 0;
         }
 
+        // Drop a context frame that is older than what this pane already
+        // renders for the same session. Within one server runtime epoch the
+        // monotonic contextSequence orders every snapshot (usage included);
+        // an unseen epoch is a new runtime (restarted/reloaded) and resets the
+        // baseline, while an epoch this pane already moved past is stale even
+        // when prev was cleared (e.g. a model change). Older servers without
+        // epoch/sequence fall back to the window revision.
+        //
+        // contextEpochIsStale reports whether dataEpoch is an older runtime
+        // epoch this pane has already moved past: the latest accepted epoch is
+        // the last history entry, and an earlier entry resurfacing is stale.
+        function contextEpochIsStale(epochs, dataEpoch) {
+            if (!dataEpoch || !Array.isArray(epochs) || epochs.length === 0) return false;
+            if (!epochs.includes(dataEpoch)) return false;
+            return dataEpoch !== epochs[epochs.length - 1];
+        }
+
+        function isStaleContextFrame(prev, data, epochs) {
+            if (!data) return false;
+            if (prev && prev.sessionId && data.sessionId && prev.sessionId !== data.sessionId) return false;
+            if (contextEpochIsStale(epochs, data.contextEpoch)) return true;
+            if (!prev) return false;
+            if (data.contextEpoch && prev.contextEpoch) {
+                if (data.contextEpoch !== prev.contextEpoch) return false;
+                if (data.contextSequence && prev.contextSequence) {
+                    return data.contextSequence < prev.contextSequence;
+                }
+            }
+            if (!data.contextRevision || !prev.contextRevision) return false;
+            return data.contextRevision < prev.contextRevision;
+        }
+
+        // recordContextEpochs updates the accepted epoch history for a frame
+        // that passed isStaleContextFrame. A new session starts fresh; a new
+        // epoch is appended so later stragglers from the previous epoch are
+        // rejected instead of flipping the pane back.
+        function recordContextEpochs(epochs, prev, data) {
+            if (!data || !data.contextEpoch) return Array.isArray(epochs) ? epochs : [];
+            const sameSession = !prev || !prev.sessionId || !data.sessionId || prev.sessionId === data.sessionId;
+            const out = sameSession && Array.isArray(epochs) ? epochs : [];
+            if (out[out.length - 1] !== data.contextEpoch && !out.includes(data.contextEpoch)) {
+                return out.concat(data.contextEpoch);
+            }
+            return out;
+        }
+
         function updateContextInfo(data) {
+            if (isStaleContextFrame(lastContextData, data, lastContextEpochs)) return;
+            lastContextEpochs = recordContextEpochs(lastContextEpochs, lastContextData, data);
             lastContextData = data || lastContextData;
             // Even a server estimate supersedes local streaming deltas.
             contextBaseUsed = data.usedTokens || 0;
@@ -1722,6 +1770,9 @@
         let contextBaseUsed = 0;
         let contextEstAdded = 0;
         let lastContextData = null;
+        // Runtime epochs already accepted by the active pane (oldest first):
+        // the last entry is current; an earlier epoch resurfacing is stale.
+        let lastContextEpochs = [];
         // Coalesces per-token context badge updates into one rAF pass.
         let ctxEstimateRafPending = false;
         // Map toolCallId → args for history replay of patch_file diffs
@@ -1749,7 +1800,7 @@
         const REPLAY_IMMEDIATE_TYPES = new Set([
             'sessions', 'notice',
             'board_state', 'automations_state', 'automations_runs',
-            'provider_test', 'mcp_test',
+            'provider_test', 'mcp_test', 'hub_test',
         ]);
         // A catalog reply (list_models, no content) is toolbar state for the
         // model picker and may render immediately; a /models list reply
@@ -1946,6 +1997,7 @@
                 resendAwaitingHistory: false,
                 compacting: false,
                 lastContextData: null,
+                contextEpochs: [],
                 contextBaseUsed: 0,
                 contextEstAdded: 0,
                 mode: 'act',
@@ -2054,6 +2106,7 @@
             pane.resendAwaitingHistory = resendAwaitingHistory;
             pane.compacting = compacting;
             pane.lastContextData = lastContextData;
+            pane.contextEpochs = lastContextEpochs;
             pane.contextBaseUsed = contextBaseUsed;
             pane.contextEstAdded = contextEstAdded;
         }
@@ -2075,6 +2128,7 @@
             else { clearTimeout(resendWatchdog); resendWatchdog = 0; }
             compacting = pane.compacting;
             lastContextData = pane.lastContextData;
+            lastContextEpochs = Array.isArray(pane.contextEpochs) ? pane.contextEpochs.slice() : [];
             contextBaseUsed = pane.contextBaseUsed;
             contextEstAdded = pane.contextEstAdded;
             updateToolbarContext(lastContextData);
@@ -2261,6 +2315,8 @@
                     applyQueueUpdate(pane, data, false);
                     break;
                 case 'context':
+                    if (isStaleContextFrame(pane.lastContextData, data, pane.contextEpochs)) break;
+                    pane.contextEpochs = recordContextEpochs(pane.contextEpochs, pane.lastContextData, data);
                     pane.lastContextData = data || pane.lastContextData;
                     if (data.sessionLabel) pane.label = data.sessionLabel;
                     pane.contextBaseUsed = data.usedTokens || 0;
@@ -4440,6 +4496,15 @@
         // the early socket already received are replayed in arrival order; a
         // socket that errored/closed before adoption is discarded and a fresh
         // one opens below, exactly like the pre-bootstrap behavior.
+        // Resolve against the document, not the origin root: the UI also runs
+        // under a path prefix (homebase /i/<id>/), where an absolute /ws
+        // would miss the instance.
+        function wsURL(rel) {
+            const u = new URL(rel, document.baseURI);
+            u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+            return u.href;
+        }
+
         function connect() {
             // Ownership marker for ws-bootstrap.js (see its ordering guard):
             // from here on this module owns the chat socket.
@@ -4451,8 +4516,7 @@
                 ws = adopted.sock;
                 adopted.adopted = true;
             } else {
-                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+                ws = new WebSocket(wsURL('ws'));
             }
 
             const onOpen = () => {
@@ -4732,8 +4796,16 @@
             notice: handleNotice,
             provider_test: handleProviderTest,
             mcp_test: handleMCPTest,
+            hub_test: handleHubTest,
             condensed: handleCondensed,
         };
+
+        // Test connection reply for the Hub tab: the server ran the TLS +
+        // auth handshake and closed again (it never enables the tunnel), so
+        // the result is painted inline in the tab.
+        function handleHubTest(data) {
+            applyHubTest(data.hubTest || null);
+        }
 
         function handleProviderTest(data) {
             const res = data.providerTest;
@@ -5789,7 +5861,15 @@
                 // Only track the session id when the pane actually
                 // adopted it (a skipped re-key keeps the old id).
                 if (data.sessionId && rp.id === data.sessionId) sessionInfoDiv.textContent = data.sessionId;
-                updateContextInfo(data);
+                // A response frame normally carries no context fields; only
+                // feed it to the context mirror when it actually carries
+                // context data (a follow-up context/config frame owns the
+                // real badge update).
+                if (data.contextLimit || data.provisionalLimit || data.usedTokens ||
+                    data.usedSource || data.usageSource || data.contextEpoch ||
+                    data.contextSequence || data.contextRevision) {
+                    updateContextInfo(data);
+                }
                 const msg = (data.content || '').split('\n')[0] || 'Session updated';
                 if (rekeySkipped) {
                     // The reply named a session another pane already

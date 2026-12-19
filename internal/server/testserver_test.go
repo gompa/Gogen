@@ -57,6 +57,9 @@ func drainServer(s *Server) {
 	// goroutines were joined above — no handler can launch another one now.
 	s.waitPersistsWithin(2 * time.Second)
 	s.stopAutomations()
+	// The tunnel host dials out and proxies into the local web server; stop
+	// it before the runtimes and the config directory go away.
+	s.stopConcentrator("shutting_down")
 	// Wait for the sweep loop to exit. Scheduler.Stop is deliberately
 	// non-blocking, but a sweep already in progress holds the automation
 	// store's lock file OPEN for its read-modify-write; Windows cannot unlink

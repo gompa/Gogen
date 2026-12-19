@@ -14,9 +14,9 @@
 //   deps.copyTextToClipboard(text)     — Promise<boolean> clipboard write
 //   deps.getMessageRawStore()          — the WeakMap<el, rawText> (shared
 //                                        with the sessions export/resend)
-import { marked } from '/vendor/marked.esm.js';
-import DOMPurify from '/vendor/dompurify.esm.js';
-import { colorizeNode, openFileAtLine, sealStreamColorize } from '/editor.js';
+import { marked } from '../vendor/marked.esm.js';
+import DOMPurify from '../vendor/dompurify.esm.js';
+import { colorizeNode, openFileAtLine, sealStreamColorize } from '../editor.js';
 
 let deps = null;
 

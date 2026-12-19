@@ -336,8 +336,19 @@ type WSMessage struct {
 	ReportedLimit    int    `json:"reportedLimit,omitempty"`    // provider's window, even when overridden
 	ContextSource    string `json:"contextSource,omitempty"`
 	ContextHint      string `json:"contextHint,omitempty"`
-	UsageSource      string `json:"usageSource,omitempty"`
-	ReserveTokens    int    `json:"reserveTokens"` // zero is meaningful in manual and custom modes
+	// ContextRevision orders context frames. Clients drop a frame whose
+	// revision is older than the context already rendered for the session,
+	// so a slow probe computed before the window resolved cannot overwrite it.
+	ContextRevision uint64 `json:"contextRevision,omitempty"`
+	// ContextEpoch identifies the context manager that produced the frame;
+	// ContextSequence is a monotonic snapshot counter within that epoch.
+	// Clients reset their ordering baseline when the epoch changes (reconnect
+	// after a restart/session reload) and drop older sequences within it, so
+	// stale async frames cannot revert usage or window state.
+	ContextEpoch    string `json:"contextEpoch,omitempty"`
+	ContextSequence uint64 `json:"contextSequence,omitempty"`
+	UsageSource     string `json:"usageSource,omitempty"`
+	ReserveTokens   int    `json:"reserveTokens"` // zero is meaningful in manual and custom modes
 	// UsedTokens is always emitted (no omitempty): 0 is meaningful
 	// (fresh session, nothing counted yet) and lets clients distinguish
 	// "0 used" from "no context data at all".
@@ -542,6 +553,7 @@ type WSMessage struct {
 	CommandApproval           string  `json:"commandApproval,omitempty"`
 	CommandSandbox            string  `json:"commandSandbox,omitempty"`
 	CommandIdleTimeoutSecs    int     `json:"commandIdleTimeoutSecs,omitempty"`
+	CommandMaxDurationSecs    int     `json:"commandMaxDurationSecs,omitempty"`
 	ContextManagement         string  `json:"contextManagement,omitempty"`  // auto | custom | manual
 	ContextOverrides          string  `json:"contextOverrides,omitempty"`   // CSV of pinned budget keys
 	ContextLimitConfig        int     `json:"contextLimitConfig,omitempty"` // 0 = auto (provider resolution)
@@ -575,6 +587,29 @@ type WSMessage struct {
 	// already accepts the token, so this is not a new capability for a
 	// connected client.
 	StatusDisplayTokenValue string `json:"statusDisplayTokenValue,omitempty"`
+	// --- hub tunnel -------------------------------------------------------
+	// Hub is the tunnel's live state, carried on every config push
+	// (CONCENTRATOR_PLAN.md §1.2, §1.3): the settings tab and the status
+	// badge render from the push, never by polling.
+	Hub *ConcentratorStatus `json:"hub,omitempty"`
+	// HubOp carries a Hub-tab operation (client→server "hub_op"): test (TLS +
+	// auth handshake, then close, without enabling) or disconnect (the kill
+	// switch).
+	HubOp *ConcentratorOpRequest `json:"hubOp,omitempty"`
+	// HubEnabled is the enable toggle (client→server inside ConfigFields) and
+	// the EFFECTIVE on/off state in config pushes, so the select shows what
+	// will actually happen (it is greyed out while --hub owns the switch).
+	HubEnabled string `json:"hubEnabled,omitempty"`
+	// HubAPIKey is client→server ONLY: the API key is a secret and is never
+	// pushed to a browser (hubApiKeySet carries the state instead, the
+	// webAuthTokenSet pattern). An explicit empty value clears the stored key.
+	HubAPIKey string `json:"hubApiKey,omitempty"`
+	// HubAPIKeySet reports whether a hub API key is stored.
+	HubAPIKeySet bool `json:"hubApiKeySet,omitempty"`
+	// HubTest carries the reply to a hub_op{"test"} — the handshake outcome,
+	// on its own message type ("hub_test") so it never looks like a settings
+	// push.
+	HubTest *ConcentratorStatus `json:"hubTest,omitempty"`
 	// StatusDisplayRow / StatusDisplayClear / StatusDisplaySource relay one
 	// display operation to web clients in browser mode: the server builds
 	// the row (it owns the turn state) and the browser POSTs it, because the
@@ -737,6 +772,9 @@ func applyContextStats(msg *WSMessage, stats agent.TurnContext, accum *agent.Usa
 	msg.ContextSource = snap.ContextSource
 	msg.ContextHint = snap.ContextHint
 	msg.ReportedLimit = snap.ReportedLimit
+	msg.ContextRevision = snap.Revision
+	msg.ContextEpoch = snap.Epoch
+	msg.ContextSequence = snap.Sequence
 	msg.UsageSource = snap.UsageSource
 	msg.ReserveTokens = snap.ReserveTokens
 	// Preserve the legacy contract (absent contextLimit = unknown).

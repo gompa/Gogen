@@ -25,7 +25,7 @@
         })();
     </script>
     <title>GoGen AI Agent</title>
-    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="styles.css">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
     <!-- Module preload hints: app.js statically imports the modules below, so
          without these the browser only discovers each one AFTER fetching and
@@ -37,30 +37,30 @@
          app.js / editor.js / components/*.js — scripts/test_modulepreload.js
          fails if a statically imported module is missing here or a hint points
          at a file that does not exist. -->
-    <link rel="modulepreload" href="/editor.js">
-    <link rel="modulepreload" href="/vendor/marked.esm.js">
-    <link rel="modulepreload" href="/vendor/dompurify.esm.js">
-    <link rel="modulepreload" href="/components/automations.js">
-    <link rel="modulepreload" href="/components/board.js">
-    <link rel="modulepreload" href="/components/composer.js">
-    <link rel="modulepreload" href="/components/delete-approval.js">
-    <link rel="modulepreload" href="/components/dialog.js">
-    <link rel="modulepreload" href="/components/icons.js">
-    <link rel="modulepreload" href="/components/markdown.js">
-    <link rel="modulepreload" href="/components/model-picker.js">
-    <link rel="modulepreload" href="/components/paint-skip.js">
-    <link rel="modulepreload" href="/components/palette.js">
-    <link rel="modulepreload" href="/components/popover.js">
-    <link rel="modulepreload" href="/components/scroll.js">
-    <link rel="modulepreload" href="/components/sessions.js">
-    <link rel="modulepreload" href="/components/settings-render.js">
-    <link rel="modulepreload" href="/components/settings-schema.js">
-    <link rel="modulepreload" href="/components/settings.js">
-    <link rel="modulepreload" href="/components/status-display.js">
-    <link rel="modulepreload" href="/components/storage.js">
-    <link rel="modulepreload" href="/components/terminal.js">
-    <link rel="modulepreload" href="/components/toc.js">
-    <link rel="modulepreload" href="/components/tool-result.js">
+    <link rel="modulepreload" href="editor.js">
+    <link rel="modulepreload" href="vendor/marked.esm.js">
+    <link rel="modulepreload" href="vendor/dompurify.esm.js">
+    <link rel="modulepreload" href="components/automations.js">
+    <link rel="modulepreload" href="components/board.js">
+    <link rel="modulepreload" href="components/composer.js">
+    <link rel="modulepreload" href="components/delete-approval.js">
+    <link rel="modulepreload" href="components/dialog.js">
+    <link rel="modulepreload" href="components/icons.js">
+    <link rel="modulepreload" href="components/markdown.js">
+    <link rel="modulepreload" href="components/model-picker.js">
+    <link rel="modulepreload" href="components/paint-skip.js">
+    <link rel="modulepreload" href="components/palette.js">
+    <link rel="modulepreload" href="components/popover.js">
+    <link rel="modulepreload" href="components/scroll.js">
+    <link rel="modulepreload" href="components/sessions.js">
+    <link rel="modulepreload" href="components/settings-render.js">
+    <link rel="modulepreload" href="components/settings-schema.js">
+    <link rel="modulepreload" href="components/settings.js">
+    <link rel="modulepreload" href="components/status-display.js">
+    <link rel="modulepreload" href="components/storage.js">
+    <link rel="modulepreload" href="components/terminal.js">
+    <link rel="modulepreload" href="components/toc.js">
+    <link rel="modulepreload" href="components/tool-result.js">
 </head>
 <body>
     <!-- Icon sprite: referenced app-wide via <use href="#i-…"> (see
@@ -104,7 +104,7 @@
     <div id="top-tabs">
         <!-- Brand mark doubles as the connection indicator: one dot,
              semantic color (green/red/amber) driven by app.js by id. -->
-        <div id="brand" title="GoGen"><span id="conn-indicator" class="disconnected" title="Disconnected" role="status" aria-live="polite" aria-label="Disconnected"></span><span class="brand-text">GoGen</span></div>
+        <div id="brand" title="GoGen"><span id="conn-indicator" class="disconnected" title="Disconnected" role="status" aria-live="polite" aria-label="Disconnected"></span><span class="brand-text">GoGen</span><span id="hub-badge" hidden title="Hub" role="status" aria-live="polite" aria-label="Hub"><span class="hub-dot"></span>hub</span></div>
         <button type="button" class="main-tab active" data-pane="chat" aria-controls="chat-pane" aria-current="true"><svg class="icon"><use href="#i-chat"></use></svg><span>Chat</span></button>
         <button type="button" class="main-tab" data-pane="editor" aria-controls="editor-pane"><svg class="icon"><use href="#i-code"></use></svg><span>Editor</span></button>
         <!-- Board tab: hidden until the server's config push reports the
@@ -605,6 +605,16 @@
                     </div>
                     <div id="provider-test-result" class="settings-note"></div>
                 </div>
+                <div id="hub-block">
+                    <p class="settings-note" id="hub-status" role="status" aria-live="polite">Status: off</p>
+                    <p class="settings-note" id="hub-key-state">No API key stored.</p>
+                    <div class="provider-form-actions">
+                        <button type="button" id="hub-test-btn" class="settings-btn-secondary">Test connection</button>
+                        <button type="button" id="hub-disconnect-btn" class="settings-btn-secondary">Disconnect</button>
+                        <button type="button" id="hub-clear-key-btn" class="settings-btn-secondary">Clear key</button>
+                    </div>
+                    <p class="settings-note" id="hub-test-result"></p>
+                </div>
                 <p class="settings-warning" id="restart-banner" hidden></p>
             </div>
         </div>
@@ -677,7 +687,7 @@
          parsed, in parallel with app.js's module graph (~940 KB), instead of
          waiting for app.js's last line. Module scripts run in document order,
          so this must stay BEFORE app.js; connect() adopts the socket. -->
-    <script type="module" src="/ws-bootstrap.js"></script>
-    <script type="module" src="/app.js"></script>
+    <script type="module" src="ws-bootstrap.js"></script>
+    <script type="module" src="app.js"></script>
 </body>
 </html>

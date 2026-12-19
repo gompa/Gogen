@@ -53,6 +53,7 @@ export var SETTINGS_TABS = [
     { id: 'automations', label: 'Automations' },
     { id: 'tools', label: 'Tools' },
     { id: 'web', label: 'Web' },
+    { id: 'hub', label: 'Hub' },
     { id: 'status-display', label: 'Status display' },
     { id: 'embeddings', label: 'Embeddings' },
     { id: 'context', label: 'Context' },
@@ -125,6 +126,11 @@ export var SETTINGS_SCHEMA = [
     { id: 'web-search-select', tab: 'web', type: 'select', label: 'Web search', storage: 'server', channel: 'runtime', field: 'webSearch', options: [['on', 'On'], ['off', 'Off']] },
     { id: 'web-search-backend-select', tab: 'web', type: 'select', label: 'Search backend', storage: 'server', channel: 'runtime', field: 'webSearchBackend', options: [['', 'DuckDuckGo'], ['brave', 'Brave']] },
     { id: 'web-search-api-key-input', tab: 'web', type: 'password', label: 'Search API key', ariaLabel: 'Web search API key', storage: 'server', channel: 'runtime', field: 'webSearchApiKey', placeholder: 'API key', note: 'Required for the Brave backend. Stored in the config file, readable only by your user.' },
+
+    // ── Hub (server runtime; the hub tunnel) ──────────────────────────
+    { id: 'hub-enabled-select', tab: 'hub', type: 'select', label: 'Enable hub', storage: 'server', channel: 'runtime', field: 'hubEnabled', options: [['off', 'Off'], ['on', 'On']], note: 'Live: turning it on or off starts or stops the tunnel immediately, no restart. The switch is greyed out while --hub or GOGEN_HUB owns it for this run.' },
+    { id: 'hub-api-key-input', tab: 'hub', type: 'password', label: 'API key', ariaLabel: 'Hub API key', storage: 'server', channel: 'runtime', field: 'hubApiKey', placeholder: 'API key', note: 'The key from the hub dashboard. It is stored in the config file (readable only by your user) and is never sent back to the browser: the field stays blank and the state below says whether a key is stored. Leave it blank to keep the stored key.' },
+    { custom: 'hub-block', tab: 'hub' },
 
     // ── Status display (server runtime; a LAN ttgo/status screen) ──────
     { id: 'status-display-select', tab: 'status-display', type: 'select', label: 'Status display (LAN status screen)', storage: 'server', channel: 'runtime', field: 'statusDisplay', options: [['off', 'Off'], ['auto', 'Auto (probe at startup)'], ['on', 'On'], ['browser', 'Browser (web UI fallback)']], note: 'Pushes live turn status to an ESP32 status screen running the ttgo/status firmware: one row per top-level turn, progress = context usage, state = running / done / error / idle. Auto probes for the screen (GET /info) in the background and enables reporting when it answers. Browser probes too, and only when the server cannot reach the display does this web UI POST the rows instead — use it when your browser can reach the display and the server cannot (web mode only). Updates are best-effort and never affect a turn.' },

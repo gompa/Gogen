@@ -17,7 +17,7 @@
 // Wiring: app.js calls initAutomations(deps) once at startup.
 //   deps.getWs() — the chat WebSocket (or null)
 
-import { icon } from '/components/icons.js';
+import { icon } from './icons.js';
 
 let deps = null;
 

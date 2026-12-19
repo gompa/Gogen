@@ -16,8 +16,8 @@
 // Wiring: app.js calls initDeleteApproval(deps) once at startup and
 // forwards the ws 'delete_approval' payload to showDeleteApproval.
 //   deps.getWs() — the chat WebSocket (or null)
-import { openDialog } from '/components/dialog.js';
-import { sendNotification } from '/components/settings.js';
+import { openDialog } from './dialog.js';
+import { sendNotification } from './settings.js';
 
 const inputArea = document.getElementById('message-input');
 const sendBtn = document.getElementById('send-btn');

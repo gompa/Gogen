@@ -9,8 +9,8 @@
 // chat-socket handlers (term_opened/term_output/term_exit and the
 // user_term_* messages) call the exported terminal* functions.
 
-import { icon } from '/components/icons.js';
-import { storageGet, storageSet } from '/components/storage.js';
+import { icon } from './icons.js';
+import { storageGet, storageSet } from './storage.js';
 
 let deps = null;
 
@@ -58,6 +58,10 @@ let userTermSpawnTimer = 0;
 // even though the panel is collapsed by default). The UMD addon-fit
 // registers against the window.Terminal global, so the scripts must
 // load in order. The promise is created once and shared.
+// Asset URLs resolve against the document, not the origin root, so the UI also
+// works when it is served under a path prefix (e.g. /i/<id>/).
+const XTERM_BASE = new URL('xterm/', document.baseURI).href;
+
 let xtermLoad = null;
 function terminalLoadXterm() {
     if (!xtermLoad) {
@@ -65,7 +69,7 @@ function terminalLoadXterm() {
         // with the scripts instead of blocking first paint in <head>.
         const css = document.createElement('link');
         css.rel = 'stylesheet';
-        css.href = '/xterm/xterm.css';
+        css.href = XTERM_BASE + 'xterm.css';
         document.head.appendChild(css);
         xtermLoad = new Promise((resolve, reject) => {
             const load = (src, next) => {
@@ -75,7 +79,7 @@ function terminalLoadXterm() {
                 s.onerror = () => reject(new Error('failed to load ' + src));
                 document.head.appendChild(s);
             };
-            load('/xterm/xterm.js', () => load('/xterm/addon-fit.js', resolve));
+            load(XTERM_BASE + 'xterm.js', () => load(XTERM_BASE + 'addon-fit.js', resolve));
         });
     }
     return xtermLoad;

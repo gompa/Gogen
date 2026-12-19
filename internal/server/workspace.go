@@ -130,6 +130,17 @@ type Workspace struct {
 	subagentMu      sync.RWMutex
 	subagentSpawner agent.SubagentSpawner
 
+	// hubChat links session agents to the homebase hub chat room (the hub_chat
+	// tool, concentrator_chat.go). It is installed only while the hub is
+	// enabled (the enable switch decides whether the tool exists at all), so
+	// it follows a live toggle: hubChatMu guards it because the settings
+	// handler writes it while sessions are being created. The link itself
+	// resolves the LIVE control stream, so opening, closing or re-dialing the
+	// tunnel needs no re-wire. Nil in a workspace built without a server (the
+	// TUI) and while the hub is off: no link, no tool.
+	hubChatMu sync.RWMutex
+	hubChat   agent.HubChat
+
 	// ProviderFactory creates a per-session provider. It must seed the
 	// provider with the workspace Model + ThinkingLevel so a new pane's
 	// first turn never fails requireModelSelected.
@@ -511,6 +522,29 @@ func (ws *Workspace) SetSubagentSpawner(sp agent.SubagentSpawner) {
 	ws.subagentMu.Unlock()
 }
 
+// GetHubChat returns the host's hub chat link (nil while the hub is off or
+// when this workspace has no server). Thread-safe: session creation reads it
+// while the settings handler may be installing or clearing it.
+func (ws *Workspace) GetHubChat() agent.HubChat {
+	if ws == nil {
+		return nil
+	}
+	ws.hubChatMu.RLock()
+	defer ws.hubChatMu.RUnlock()
+	return ws.hubChat
+}
+
+// SetHubChat installs (or clears, with nil) the hub chat link every session
+// created afterwards gets. Thread-safe; hubChatMu is a leaf lock.
+func (ws *Workspace) SetHubChat(h agent.HubChat) {
+	if ws == nil {
+		return
+	}
+	ws.hubChatMu.Lock()
+	ws.hubChat = h
+	ws.hubChatMu.Unlock()
+}
+
 // EnsureBoardManager returns the shared board manager, creating it (rooted at
 // the current working dir / global board dir) on first use. Settings surfaces
 // call it when the board feature is enabled so the manager exists before the
@@ -762,6 +796,7 @@ func (ws *Workspace) NewSessionAgent(snap *agent.SessionSnapshot, id string) *ag
 		SkillsManager:        ws.skillsManager,
 		InstructionsEnabled:  runtimeCfg.AgentInstructionsEnabled(),
 		SubagentSpawner:      ws.GetSubagentSpawner(),
+		HubChat:              ws.GetHubChat(),
 		SkillsEnabled:        ws.GetSkillsEnabled(),
 		TerminalEnabled:      ws.GetTerminalEnabled(),
 		CodeIndex:            ws.codeIndex,

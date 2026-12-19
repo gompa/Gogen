@@ -157,21 +157,15 @@ func (s *Server) handleWSUserMessage(ws *wsConn, r *http.Request, pane **session
 	a := rt.agent
 	modeOut, modeHandled := a.HandleModeCommand(msg.Content)
 	if modeHandled {
-		cfg := agentConfigMsgBasic(a)
-		fillModelPricing(a, &cfg)
-		s.decorateConfig(&cfg)
 		rt.releaseTurn()
-		echoConfigReply(rt, ws, r.Context(), a, &cfg, &WSMessage{Type: "response", Content: modeOut}, false)
+		s.echoConfigReply(rt, ws, r.Context(), a, true, &WSMessage{Type: "response", Content: modeOut}, false)
 		return
 	}
 
 	thinkOut, thinkHandled := a.HandleThinkingCommand(msg.Content)
 	if thinkHandled {
-		cfg := agentConfigMsgBasic(a)
-		fillModelPricing(a, &cfg)
-		s.decorateConfig(&cfg)
 		rt.releaseTurn()
-		echoConfigReply(rt, ws, r.Context(), a, &cfg, &WSMessage{Type: "response", Content: thinkOut}, false)
+		s.echoConfigReply(rt, ws, r.Context(), a, true, &WSMessage{Type: "response", Content: thinkOut}, false)
 		return
 	}
 
@@ -196,16 +190,13 @@ func (s *Server) handleWSUserMessage(ws *wsConn, r *http.Request, pane **session
 
 	if sel, isModels := agent.ParseModelsCommand(msg.Content); isModels && sel != "" {
 		out, _, modelErr := a.HandleModelsCommand(r.Context(), msg.Content)
-		cfg := agentConfigMsgBasic(a)
-		fillModelPricing(a, &cfg)
-		s.decorateConfig(&cfg)
 		rt.releaseTurn()
 		resp := WSMessage{Type: "response", Content: out}
 		if modelErr != nil {
 			// A failed selection changes nothing: report the error and skip
 			// the config frame (it would pay for a tokenization pass to
 			// describe state the client already has).
-			echoConfigReply(rt, ws, r.Context(), a, nil, &WSMessage{
+			s.echoConfigReply(rt, ws, r.Context(), a, false, &WSMessage{
 				Type: "response", Content: fmt.Sprintf("Error: %v", modelErr),
 			}, false)
 			return
@@ -213,7 +204,7 @@ func (s *Server) handleWSUserMessage(ws *wsConn, r *http.Request, pane **session
 		// The reply carries the new model's identity and usage so the client's
 		// toolbar updates from the same frame, in the same order (the send
 		// queue is FIFO): config first, then the answer.
-		echoConfigReply(rt, ws, r.Context(), a, &cfg, &resp, true)
+		s.echoConfigReply(rt, ws, r.Context(), a, true, &resp, true)
 		return
 	}
 

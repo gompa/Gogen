@@ -6,7 +6,6 @@ import (
 
 	"gogen/internal/config"
 	"gogen/internal/contextmgr"
-	"gogen/internal/llm"
 )
 
 // runtimeConfigFields are the config option names the runtime-config branch
@@ -74,10 +73,23 @@ func (s *Server) handleWSRuntimeConfig(ws *wsConn, msg WSMessage) {
 	if len(contextFields) != 0 {
 		s.applyContextFields(&r, contextFields)
 	}
+	// One applyLive per shared group: the hub tunnel's enable toggle and its
+	// API key both restart the host, and a save carrying both must restart it
+	// once (a second restart would send another bye frame, dial again and
+	// churn the status log).
+	appliedGroups := make(map[string]bool, 2)
 	for name := range seen {
-		if f := configFields[name]; f.applyLive != nil {
-			f.applyLive(s, &r)
+		f := configFields[name]
+		if f.applyLive == nil {
+			continue
 		}
+		if group := sharedLiveApply(name); group != "" {
+			if appliedGroups[group] {
+				continue
+			}
+			appliedGroups[group] = true
+		}
+		f.applyLive(s, &r)
 	}
 
 	// Persist + broadcast off the read loop (file write + fan-out). A staged
@@ -90,7 +102,15 @@ func (s *Server) handleWSRuntimeConfig(ws *wsConn, msg WSMessage) {
 			forceSecrets = true
 		}
 	}
-	s.persistAndBroadcast(nil, forceSecrets)
+	// A context budget/mode edit may have cleared or reset a resolved window
+	// (pin removed, limit 0, mode switched); reconcile every live session
+	// through the central component BEFORE the broadcast so clients receive
+	// the resolved window instead of the 16k provisional fallback.
+	var pre func()
+	if seen["contextLimit"] || seen["contextManagement"] {
+		pre = s.syncContextsAfterSettings
+	}
+	s.persistAndBroadcast(pre, forceSecrets)
 	if len(restartChanged) > 0 {
 		writeNotice(ws, "settings", true, "Saved — restart gogen for these to take effect: "+strings.Join(restartChanged, ", "))
 	}
@@ -123,23 +143,6 @@ func (s *Server) applyToolOutputCap(r *config.Config) {
 	s.ws.Exec.SetMaxToolOutputBytes(toolOutputCap(r))
 }
 
-// applyAgentInstructionsToAll pushes the agent_instructions flag to every
-// live session agent. Enabling also RE-RENDERS the section from the agent's
-// current working dir (the render is skipped while the flag is off, so
-// flipping the flag alone would leave the section empty), and disabling
-// makes EffectiveGuidelines return the project guidelines alone.
-func (s *Server) applyAgentInstructionsToAll(r *config.Config) {
-	on := r.AgentInstructionsEnabled()
-	for _, rt := range s.registry.runtimes() {
-		rt.agent.SetInstructionsEnabled(on)
-		if on {
-			// Snapshot accessor: this runs off the turn goroutine while a
-			// working-dir change may be publishing the field.
-			rt.agent.RefreshWorkspaceInstructions(rt.agent.WorkingDirSnapshot())
-		}
-	}
-}
-
 // applyJobNoticesToAll installs or removes every live session's job-notice
 // hook: with the feature on, a background job finishing naturally delivers
 // its summary into that session (which starts a turn on it); with it off the
@@ -156,28 +159,6 @@ func (s *Server) applyJobNoticesToAll(r *config.Config) {
 		}
 		sid := rt.agent.SessionID
 		rt.agent.SetJobNoticeHook(func(summary string) { deliverer(sid, summary) })
-	}
-}
-
-// applyTestLintCommandsToAll pushes the configured test/lint command
-// overrides to every live session agent. Each agent drops its cached project
-// profile, so the next turn re-detects the project profile with the new
-// overrides; sessions created afterwards seed them from the runtime overlay.
-// No turn locks: the agent stores both under its stats lock.
-func (s *Server) applyTestLintCommandsToAll(r *config.Config) {
-	testCommand, lintCommand := r.TestCommand, r.LintCommand
-	for _, rt := range s.registry.runtimes() {
-		rt.agent.SetTestLintCommands(testCommand, lintCommand)
-	}
-}
-
-// applyPreserveReasoningToAll pushes the preserve_reasoning mode to every
-// live session's OpenAI provider.
-func (s *Server) applyPreserveReasoningToAll(mode string) {
-	for _, rt := range s.registry.runtimes() {
-		if p, ok := rt.agent.Provider.(*llm.OpenAIProvider); ok {
-			p.SetPreserveReasoningMode(mode)
-		}
 	}
 }
 

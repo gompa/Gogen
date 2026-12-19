@@ -13,7 +13,7 @@
 // renderSettings() must run before settings.js looks the controls up by
 // id (it is called at the top of settings.js, after the module imports).
 
-import { SETTINGS_TABS, SETTINGS_SCHEMA } from '/components/settings-schema.js';
+import { SETTINGS_TABS, SETTINGS_SCHEMA } from './settings-schema.js';
 
 // Builds the input/select/textarea for one schema entry.
 function buildControl(entry) {

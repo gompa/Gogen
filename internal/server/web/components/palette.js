@@ -7,7 +7,7 @@
 // through the exports. Keeping the catalog in app.js keeps the palette
 // free of any session-state coupling (the entries' run() closures are
 // app.js's).
-import { openModal, closeModal } from '/editor.js';
+import { openModal, closeModal } from '../editor.js';
 
 const paletteOverlay = document.getElementById('command-palette-overlay');
 const paletteInput = document.getElementById('command-palette-input');

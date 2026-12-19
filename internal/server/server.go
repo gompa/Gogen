@@ -203,6 +203,20 @@ type Server struct {
 	// automation_sched.go): started with Start / the settings toggle,
 	// stopped on toggle-off and shutdown.
 	automations automationHost
+	// concentrator owns the hub tunnel lifecycle (see concentrator_host.go):
+	// started with Serve / the settings toggle and key changes, stopped on
+	// toggle-off, the kill switch and shutdown.
+	concentrator concentratorHost
+	// concentratorClose records why the last tunnel session ended (a bye
+	// reason, or a dial failure code) so the loop can pick the contract's
+	// reaction. Leaf lock of its own: never taken while holding
+	// concentrator.mu.
+	concentratorClose concentratorClose
+	// webPort is the port the local web server is actually listening on. The
+	// tunnel proxies to 127.0.0.1:webPort, so it must be the BOUND port (an
+	// ephemeral ":0" bind reports its real one here), which is why Serve
+	// records it from the listener rather than reading web_bind.
+	webPort atomic.Int32
 }
 
 func NewServer(a *agent.Agent, cfg *config.Config) *Server {
@@ -273,6 +287,16 @@ func NewServer(a *agent.Agent, cfg *config.Config) *Server {
 		return prov, nil
 	}
 	s.mcpTestFn = mcp.TestServer
+	// The tunnel host's two callbacks into the config layer (see
+	// concentratorHost.push / storeKey for why they are function values).
+	s.concentrator.push = s.broadcastConfigAll
+	s.concentrator.storeKey = func(key string) {
+		r := s.ws.GetRuntimeConfig()
+		r.HubKey = key
+		s.ws.SetRuntimeConfig(r)
+		s.persistConfigForced(s.effectiveConfig())
+		s.broadcastConfigAll()
+	}
 	// Browser-mode status display: the web server (not main) owns the
 	// startup application, because only it can install the relay sink.
 	s.applyStatusDisplayStartup()
@@ -280,10 +304,15 @@ func NewServer(a *agent.Agent, cfg *config.Config) *Server {
 	// the server starts; push the result to the session's clients so the
 	// toolbar does not keep showing a model that was cleared or replaced by
 	// the validation.
-	a.OnModelChanged = func() {
+	refreshAgent := func() {
 		s.pushConfigForAgent(a)
 		s.maybeProbeReasoningEfforts(context.Background(), a)
 	}
+	a.OnModelChanged = refreshAgent
+	// Context-sync notifications (background retry, route/settings reconcile
+	// on an agent with no OnModelChanged) refresh this session's clients via
+	// the same config push path.
+	a.SetContextChangedHook(refreshAgent)
 	// Agent board-tool mutations broadcast a fresh board_state so every open
 	// kanban tab stays live, plus a success notice (toast) so the user sees
 	// agent-triggered changes even when they didn't initiate them (the
@@ -356,6 +385,12 @@ func NewServer(a *agent.Agent, cfg *config.Config) *Server {
 			ws.jobNoticeDeliverer(a.SessionID, summary)
 		})
 	}
+	// Hub chat: the hub_chat tool exists only while the hub is enabled, so the
+	// link is installed through the same gate the tunnel host follows (see
+	// installHubChat). It is re-evaluated on every hub settings change, so a
+	// live toggle adds or removes the tool on the initial agent and on every
+	// live runtime.
+	s.installHubChat()
 	return s
 }
 
@@ -374,6 +409,10 @@ func (s *Server) SetDefaultModel(name string) {
 // from the live runtime overlay, so a settings-modal change applies to
 // runtimes created afterwards.
 func (s *Server) newSessionRuntimeFor(a *agent.Agent) *sessionRuntime {
+	if a != nil {
+		agentRef := a
+		a.SetContextChangedHook(func() { s.pushConfigForAgent(agentRef) })
+	}
 	return newWorkspaceRuntime(a, s.ws)
 }
 
@@ -513,12 +552,17 @@ func (s *Server) sendAttachPayload(ctx context.Context, ws *wsConn, rt *sessionR
 		// re-register (sendHistory=false) the session_state sent above already
 		// told the client whether the session is mid-turn; these frames just
 		// refresh the pane's toolbar/context mirrors.
+		// Build the pair under configMu from current state so a concurrent
+		// validation/provider push cannot be overwritten by an older attach
+		// frame computed before it (and the pair stays adjacent in the queue).
+		rt.configMu.Lock()
 		basic := agentConfigMsgBasic(rt.agent)
 		full := agentConfigMsg(ctx, rt)
 		s.decorateConfig(&basic)
 		s.decorateConfig(&full)
 		_ = ws.writeJSON(basic)
 		_ = ws.writeJSON(full)
+		rt.configMu.Unlock()
 		// Derive llama.cpp reasoning-effort options for the (possibly
 		// restored) model and push a correction when they differ from the
 		// fallback set the configs above carried.
@@ -711,6 +755,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.startAutomations()
 	}
 	defer s.stopAutomations()
+
+	// Homebase/concentrator tunnel: dial out and proxy the local web UI over
+	// it while the enable rules say it is on (the settings tab starts/stops
+	// it live). The proxy targets the port this listener actually got, so an
+	// ephemeral ":0" bind is tunnelable.
+	s.webPort.Store(int32(portOfAddr(ln.Addr())))
+	s.startConcentrator()
+	defer s.stopConcentrator("shutting_down")
 
 	select {
 	case <-ctx.Done():

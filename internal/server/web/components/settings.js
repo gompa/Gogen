@@ -26,16 +26,16 @@
 //   deps.setSubagentThinkingLevel(v) — the settings subagent picker state
 //   deps.renderSubagentPicker()      — re-render the settings subagent picker
 
-import { openModal, closeModal, setMonacoTheme, applyEditorPrefs } from '/editor.js';
-import { requestBoardState, setBoardStartPrompt } from '/components/board.js';
-import { requestAutomationsState, automationsPaneVisible } from '/components/automations.js';
-import { icon } from '/components/icons.js';
-import { SETTINGS_SCHEMA } from '/components/settings-schema.js';
-import { renderSettings } from '/components/settings-render.js';
+import { openModal, closeModal, setMonacoTheme, applyEditorPrefs } from '../editor.js';
+import { requestBoardState, setBoardStartPrompt } from './board.js';
+import { requestAutomationsState, automationsPaneVisible } from './automations.js';
+import { icon } from './icons.js';
+import { SETTINGS_SCHEMA } from './settings-schema.js';
+import { renderSettings } from './settings-render.js';
 // Safe localStorage access (see storage.js): several preferences below are
 // read at module top level, where an unguarded access would throw in a
 // storage-blocked browser and abort this module's (and app.js's) evaluation.
-import { storageGet, storageSet, storageRemove } from '/components/storage.js';
+import { storageGet, storageSet, storageRemove } from './storage.js';
 
 // Build the modal body (sidebar + panels + rows) from the schema
 // (components/settings-schema.js) before any control is looked up by id
@@ -635,6 +635,12 @@ export function applyRuntimeSettings(data) {
     }
     const statusTokenEl = document.getElementById('status-display-token-input');
     if (statusTokenEl) statusTokenEl.placeholder = data.statusDisplayTokenSet ? 'Token set (blank keeps stored)' : 'Token';
+    // Hub tunnel: the key is never pushed, so the field reports the stored
+    // state through its placeholder and the key-state line, and the status
+    // block + badge render the pushed hub snapshot.
+    const hubKeyEl = document.getElementById('hub-api-key-input');
+    if (hubKeyEl) hubKeyEl.placeholder = data.hubApiKeySet ? 'API key set (blank keeps stored)' : 'API key';
+    applyHubSettings(data.hub);
     const banner = document.getElementById('restart-banner');
     if (banner) {
         if (Array.isArray(data.restartRequired) && data.restartRequired.length > 0) {
@@ -686,6 +692,101 @@ export function applyRuntimeSettings(data) {
         deps.setReviewAgentThinkingLevel(data.reviewAgentThinkingLevel || '');
         if (isSettingsOpen()) deps.renderReviewAgentPicker();
     }
+}
+
+// === Hub (tunnel): status, badge and the two ops ===
+// The status arrives on every config push (data.hub, filled by the server from
+// the live tunnel host), so the tab and the header badge follow the tunnel
+// without polling (CONCENTRATOR_PLAN.md §1.3). The enable toggle and the API
+// key are ordinary runtime controls wired above; the two actions that are not
+// a settings save go out as hub_op messages.
+function hubStatusText(c) {
+    const state = c.state || 'off';
+    if (state === 'connected') {
+        const host = c.host ? ' @ ' + c.host : '';
+        return 'connected as ' + (c.clientName || 'unknown') + host;
+    }
+    if (c.text) return c.text;
+    return state;
+}
+
+export function applyHubSettings(c) {
+    const statusEl = document.getElementById('hub-status');
+    const keyEl = document.getElementById('hub-key-state');
+    const badge = document.getElementById('hub-badge');
+    const toggle = document.getElementById('hub-enabled-select');
+    const disconnectBtn = document.getElementById('hub-disconnect-btn');
+    if (!c || typeof c !== 'object') {
+        if (badge) badge.hidden = true;
+        return;
+    }
+    const text = hubStatusText(c);
+    if (statusEl) {
+        let line = 'Status: ' + text;
+        if (c.retryInSecs > 0 && c.state === 'retrying') line += ' (' + (c.detail || 'retrying') + ')';
+        else if (c.detail && c.state !== 'connected') line += ' — ' + c.detail;
+        if (c.connectedAt && c.state === 'connected') line += ' · since ' + c.connectedAt;
+        statusEl.textContent = line;
+    }
+    if (keyEl) keyEl.textContent = c.keySet ? 'API key stored.' : 'No API key stored.';
+    if (toggle) {
+        // --hub / GOGEN_HUB owns the switch for this run: the toggle is greyed
+        // out with that hint in its tooltip.
+        toggle.disabled = !!c.locked;
+        toggle.title = c.locked ? 'set by --hub / GOGEN_HUB for this run' : '';
+    }
+    if (disconnectBtn) disconnectBtn.disabled = !c.enabled || c.state === 'disconnected';
+    if (badge) {
+        badge.hidden = !c.enabled;
+        badge.dataset.state = c.state || 'off';
+        const tooltip = [text];
+        if (c.detail && c.state !== 'connected') tooltip.push(c.detail);
+        badge.title = tooltip.join(' · ');
+        badge.setAttribute('aria-label', 'Hub: ' + tooltip.join(', '));
+    }
+}
+
+// applyHubTest renders the reply to a Test connection run. The test never
+// enables the tunnel, so this only paints the result line.
+export function applyHubTest(res) {
+    const el = document.getElementById('hub-test-result');
+    if (!el) return;
+    if (!res) {
+        el.textContent = '';
+        return;
+    }
+    if (res.state === 'connected') {
+        el.textContent = '✓ ' + hubStatusText(res);
+        return;
+    }
+    el.textContent = '✗ ' + (res.detail || res.text || 'connection failed');
+}
+
+function sendHubOp(action) {
+    const ws = deps.getWs();
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'hub_op', hubOp: { action } }));
+}
+
+const hubTestBtn = document.getElementById('hub-test-btn');
+if (hubTestBtn) {
+    hubTestBtn.addEventListener('click', () => {
+        const el = document.getElementById('hub-test-result');
+        if (el) el.textContent = 'Testing…';
+        sendHubOp('test');
+    });
+}
+const hubDisconnectBtn = document.getElementById('hub-disconnect-btn');
+if (hubDisconnectBtn) {
+    hubDisconnectBtn.addEventListener('click', () => sendHubOp('disconnect'));
+}
+// Clear key: an explicit empty value, which is the one way to remove a stored
+// key (the field itself keeps the stored key when left blank).
+const hubClearKeyBtn = document.getElementById('hub-clear-key-btn');
+if (hubClearKeyBtn) {
+    hubClearKeyBtn.addEventListener('click', () => {
+        sendRuntimeConfig({ hubApiKey: { prop: 'hubApiKey', value: '' } });
+    });
 }
 
 // === MCP server list: server-backed (mcp_save / mcp_delete / test_mcp) ===

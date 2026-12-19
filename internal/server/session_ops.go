@@ -122,6 +122,15 @@ func (s *Server) loadOrCreateRuntime(id string) (*sessionRuntime, error) {
 	// delete/prune/shutdown (its in-memory turn state could be lost or its
 	// file pruned out from under it).
 	if registered, ok := s.registry.get(id); ok {
+		if registered != rt {
+			// A concurrent attach registered its runtime between our get and our
+			// register (register dedupes). Our constructed agent is an orphan:
+			// close it so its background work/terminals are released and it does
+			// not linger with a stale context-changed hook (REVIEW_FINDINGS #10b).
+			// Construction no longer flushes, so nothing was persisted by the
+			// losing path.
+			a.Close()
+		}
 		rt = registered
 	}
 	// Model validation is spawned by the runtime owner (not by
@@ -129,7 +138,7 @@ func (s *Server) loadOrCreateRuntime(id string) (*sessionRuntime, error) {
 	// session's clients, which requires the registered runtime. When a
 	// concurrent attach won the registration race above, this agent is an
 	// unregistered orphan — the winner validates its own agent.
-	if rt.agent == a && snap.Model != "" {
+	if rt.agent == a {
 		s.validateModelAsync(rt, snap.Model)
 	}
 	return rt, nil
@@ -445,13 +454,15 @@ func (s *Server) sessionFork(ctx context.Context, ws *wsConn, pane **sessionRunt
 	ref := src.agent.CurrentModelRef()
 	todos := src.agent.TodoManager.Snapshot()
 	snap := agent.SessionSnapshot{
-		WorkingDir:    s.ws.GetWorkingDir(),
-		Model:         ref.WireID(),
-		ModelProvider: ref.ProfileName(),
-		Mode:          mode.String(),
-		ThinkingLevel: string(thinking),
-		Todos:         todos,
-		Messages:      forkedMsgs,
+		WorkingDir:           s.ws.GetWorkingDir(),
+		Model:                ref.WireID(),
+		ModelProvider:        ref.ProfileName(),
+		ContextLimit:         src.agent.ResolvedContextLimit(),
+		ContextLimitEstimate: src.agent.ContextLimitEstimate(),
+		Mode:                 mode.String(),
+		ThinkingLevel:        string(thinking),
+		Todos:                todos,
+		Messages:             forkedMsgs,
 	}
 	a := s.ws.NewSessionAgent(&snap, newID)
 	rt := s.newSessionRuntimeFor(a)
@@ -462,10 +473,9 @@ func (s *Server) sessionFork(ctx context.Context, ws *wsConn, pane **sessionRunt
 	// Validate the forked model asynchronously and push the result to the
 	// fork's clients: the model came from the source session, which may
 	// itself have been restored with a model that no longer exists on the
-	// current provider.
-	if snap.Model != "" {
-		s.validateModelAsync(rt, snap.Model)
-	}
+	// current provider. Always run the central validation/sync (an empty
+	// model still drives the context probe / sole-model auto-select).
+	s.validateModelAsync(rt, snap.Model)
 	// Persist the forked session. The source session is deliberately NOT
 	// touched (no TouchSession): forking is an interaction with the FORK,
 	// not the source, and bumping the source's Updated would push it to the

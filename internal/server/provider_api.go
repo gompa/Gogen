@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"gogen/internal/agent"
 	"gogen/internal/config"
 	"gogen/internal/llm"
 )
@@ -238,18 +240,35 @@ func (s *Server) applyProviderList(ws *wsConn, providers []config.OpenAIProvider
 
 // applyProviderProfilesToAll refreshes every live session provider with the
 // workspace's current registered profile list. SetProfiles swaps the client
-// sets and invalidates the catalog cache; the next ListModels/turn
-// re-fetches every endpoint. No turn locks needed — all provider state is
-// internally synchronized.
+// sets and invalidates the catalog cache; each affected session then goes
+// through the central context-sync component (route change: clear the old
+// route's usage/window and probe the new one) so the config broadcast that
+// follows carries resolved windows instead of the 16k provisional fallback.
+// No turn locks needed — all provider state is internally synchronized.
 func (s *Server) applyProviderProfilesToAll() {
 	profiles := s.ws.providerProfiles()
+	var targets []*sessionRuntime
 	for _, rt := range s.registry.runtimes() {
 		if p, ok := rt.agent.Provider.(*llm.OpenAIProvider); ok {
 			if err := p.SetProfiles(profiles); err == nil {
-				rt.agent.InvalidateProviderContext()
+				targets = append(targets, rt)
 			}
 		}
 	}
+	if len(targets) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, rt := range targets {
+		wg.Add(1)
+		go func(rt *sessionRuntime) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rt.agent.SyncContextWindow(ctx, agent.ContextSyncRoute)
+		}(rt)
+	}
+	wg.Wait()
 }
 
 // revalidateSessionModels clears the current model of any session whose
@@ -282,11 +301,36 @@ func (s *Server) revalidateSessionModels() {
 		}
 		if p, ok := rt.agent.Provider.(*llm.OpenAIProvider); ok {
 			_ = p.SetModel("")
-			rt.agent.InvalidateProviderContext()
 		}
-		_, _ = rt.agent.Provider.ModelContextLimit(ctx) // sole-model auto-select
+		// Route change: clear the removed model's window/usage, probe the
+		// replacement (ProbeContextWindow performs sole-model auto-select),
+		// persist the new model/window, then push the corrected config.
+		rt.agent.SyncContextWindow(ctx, agent.ContextSyncRoute)
+		rt.agent.FlushSession()
 		s.pushConfigForAgent(rt.agent)
 	}
+}
+
+// syncContextsAfterSettings runs the central context-sync component for every
+// live runtime after context budget/mode settings changed. Runs in parallel
+// and is bounded; called from the persist+broadcast pre hook so the config
+// broadcast that follows carries the reconciled window.
+func (s *Server) syncContextsAfterSettings() {
+	runtimes := s.registry.runtimes()
+	var wg sync.WaitGroup
+	for _, rt := range runtimes {
+		if rt.agent == nil || rt.agent.Context == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(a *agent.Agent) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			a.SyncContextWindow(ctx, agent.ContextSyncSettings)
+		}(rt.agent)
+	}
+	wg.Wait()
 }
 
 // validHTTPURL reports whether v parses as an http(s) URL with a host.

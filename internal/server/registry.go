@@ -43,24 +43,48 @@ type sessionRuntime struct {
 	// turnMu.
 	live liveTurnState
 
-	// approvals are pending delete-approval requests, keyed by approvalID
-	// (per-session, so two sessions' approvals cannot collide, E5). Each
-	// entry keeps the original broadcast payload (paths/reason) so a
-	// reconnecting client can be re-notified of the pending request (F2).
+	// approvals are pending approval requests (delete and blocked-command),
+	// keyed by approvalID (per-session, so two sessions' approvals cannot
+	// collide, E5). Each entry keeps the original broadcast payload
+	// (paths/command/reason) so a reconnecting client can be re-notified of
+	// the pending request (F2).
 	approvalMu sync.Mutex
 	approvals  map[string]*pendingApproval
 
-	// approvalHold is how long pending delete approvals survive the last
+	// approvalHold is how long pending approvals survive the last
 	// attached client detaching before they are auto-denied. Zero (the
 	// default) denies immediately on detach (D10); a positive value gives a
 	// reconnecting client a window to answer before the hold expires.
 	approvalHold time.Duration
+
+	// turnFailed remembers that the current turn wrote a "response" frame
+	// starting with "Error:" (the UI's turn-error rule), so the turn_end that
+	// follows can report error:true on the tunnel's control stream. Guarded by
+	// itself: set and swapped from broadcast() on the turn path.
+	turnFailed atomic.Bool
+
+	// lastActive is the unix-nano time of the last sign of life on this
+	// runtime — a client attaching to it or a frame it broadcast. It is the
+	// only activity ordering the server keeps, and inbound hub chat uses it to
+	// pick "the session in use right now" (concentrator_chat.go). A single
+	// atomic store on the broadcast path: no lock, no contention worth
+	// measuring next to marshalling a frame.
+	lastActive atomic.Int64
 
 	// clients are the attached sockets; broadcast() fans events out to all
 	// of them. A write failure detaches that socket, never cancels
 	// the turn.
 	clientsMu sync.Mutex
 	clients   map[*wsConn]struct{}
+
+	// configMu serializes config-frame emission for this session (attach
+	// handshake, config echoes, background validation/provider pushes). Every
+	// producer builds the frame from the CURRENT agent state while holding it,
+	// so a slow earlier echo can never land after a newer one and revert the
+	// client's model/mode/thinking/context state. Leaf lock: callers must not
+	// hold turnMu, and the critical section never takes turnMu (ContextStats
+	// and agentConfigMsgBasic are internally synchronized).
+	configMu sync.Mutex
 
 	// passive is the subset of clients attached for approval delivery only,
 	// not as viewers (the board start's background attach: the initiating
@@ -399,6 +423,9 @@ func (rt *sessionRuntime) attachWithRole(ws *wsConn, passive bool) bool {
 		delete(rt.passive, ws) // viewer attach upgrades a passive socket
 	}
 	rt.clientsMu.Unlock()
+	// A pane opening on this session is the strongest "in use" signal there
+	// is: record it for the hub-chat target rule (concentrator_chat.go).
+	rt.touchActivity()
 	// A reconnecting client missed the original delete_approval broadcast.
 	// Re-notify it of every pending approval (F2: the hold window is only
 	// actionable if the reconnected client knows the approval ids). The
@@ -521,6 +548,20 @@ func (rt *sessionRuntime) viewerCount() int {
 	return len(rt.clients) - len(rt.passive)
 }
 
+// touchActivity records that something just happened on this runtime (a client
+// attached, or it broadcast a frame). Lock-free: a single atomic store, called
+// from the broadcast path.
+func (rt *sessionRuntime) touchActivity() {
+	rt.lastActive.Store(time.Now().UnixNano())
+}
+
+// activity returns the last activity stamp (unix nanos, 0 when nothing has
+// happened on the runtime yet). Inbound hub chat orders sessions by it to pick
+// the one in use (concentrator_chat.go).
+func (rt *sessionRuntime) activity() int64 {
+	return rt.lastActive.Load()
+}
+
 // viewedBy reports whether ws is attached to this runtime as a genuine
 // viewer (a pane open on that connection), as opposed to a passive
 // approval-only attachment. sessionResume uses it to distinguish "resume
@@ -577,6 +618,12 @@ func (rt *sessionRuntime) claimClose() bool {
 // the stream goroutine's enqueue is bounded by the send-queue timeout, so a
 // dead socket cannot stall the turn.
 func (rt *sessionRuntime) broadcast(msg WSMessage) {
+	// Any frame this session emits is a sign of life: record it so an inbound
+	// hub chat message lands in the session that is actually in use.
+	rt.touchActivity()
+	// The homebase tunnel's event tap is offered every broadcast first: it is
+	// non-blocking (buffered, drop-oldest), so it can never delay a turn.
+	rt.tapTunnelEvent(&msg)
 	// Marshal and prepare ONCE for all clients: the old per-client writeJSON
 	// re-marshaled (and re-deflated) the same payload for every socket, which
 	// for a multi-MB session history dominated the fan-out.
@@ -664,6 +711,11 @@ func (rt *sessionRuntime) evictOrphanedIfPossible() {
 // delivery worker (signalDeliveries): every turn runner calls this on exit,
 // so pending system messages are flushed exactly when a turn ends.
 func (rt *sessionRuntime) setTurnActive(active bool, startedAt time.Time, owner *wsConn) {
+	// A new turn starts with a clean error flag: the turn_end that reads it
+	// must never inherit the previous turn's failure.
+	if active {
+		rt.turnFailed.Store(false)
+	}
 	rt.stateMu.Lock()
 	rt.turnActive = active
 	rt.startedAt = startedAt
@@ -725,6 +777,58 @@ func (rt *sessionRuntime) autoDenyPendingApprovals() {
 	rt.approvalMu.Unlock()
 }
 
+// awaitApproval registers one pending approval, broadcasts its prompt to every
+// attached client, and waits for the first response. With no attached client
+// the request is DENIED fail-closed (false, nil): an unattended turn must not
+// block on a prompt nobody can answer, and by default a destructive delete or
+// a dangerous command never runs unless a human allows it.
+//
+// The client count is re-checked AFTER the broadcast: the last client may have
+// detached between the initial guard and the registration, after detach's
+// auto-deny sweep already ran. Without the re-check an approval registered
+// after that sweep would wait forever (detach never cancels a running turn).
+// With a hold, arm the hold instead of denying — a client can still reattach
+// within the window and the timer answers the request otherwise. Without a
+// hold, deny it now. Both approvers share this flow so the guard cannot
+// diverge between them.
+func (rt *sessionRuntime) awaitApproval(ctx context.Context, pa *pendingApproval, prompt WSMessage) (bool, error) {
+	if rt.clientCount() == 0 {
+		return false, nil
+	}
+	id := newApprovalID()
+	ch := make(chan bool, 1)
+
+	pa.ch = ch
+	rt.approvalMu.Lock()
+	rt.approvals[id] = pa
+	rt.approvalMu.Unlock()
+
+	defer func() {
+		rt.approvalMu.Lock()
+		delete(rt.approvals, id)
+		rt.approvalMu.Unlock()
+	}()
+
+	prompt.ApprovalID = id
+	prompt.SessionID = rt.agent.SessionID
+	rt.broadcast(prompt)
+
+	if rt.clientCount() == 0 {
+		if rt.approvalHold > 0 {
+			rt.scheduleAutoDenyAfter(rt.approvalHold)
+		} else {
+			rt.completeApproval(id, false)
+		}
+	}
+
+	select {
+	case approved := <-ch:
+		return approved, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
 // deleteApprover returns the session-scoped delete approver. Requests are
 // broadcast to all attached clients; the first response wins.
 //
@@ -734,49 +838,9 @@ func (rt *sessionRuntime) autoDenyPendingApprovals() {
 // would hold turnMu, pin the runtime, and stall the rest of the queue).
 func (rt *sessionRuntime) deleteApprover() agent.DeleteApprover {
 	return func(ctx context.Context, req agent.DeleteRequest) (bool, error) {
-		if rt.clientCount() == 0 {
-			return false, nil
-		}
-		id := newApprovalID()
-		ch := make(chan bool, 1)
-
-		rt.approvalMu.Lock()
-		rt.approvals[id] = &pendingApproval{ch: ch, kind: "delete", paths: req.Paths, reason: req.Reason}
-		rt.approvalMu.Unlock()
-
-		defer func() {
-			rt.approvalMu.Lock()
-			delete(rt.approvals, id)
-			rt.approvalMu.Unlock()
-		}()
-
-		rt.broadcast(WSMessage{
-			Type:       "delete_approval",
-			ApprovalID: id,
-			Paths:      req.Paths,
-			Reason:     req.Reason,
-			SessionID:  rt.agent.SessionID,
-		})
-		// The last client may have detached between the guard above and the
-		// registration: detach auto-denies what is already pending, so an
-		// approval registered after that sweep would wait forever. With a
-		// hold, arm the hold instead of denying: a client can still reattach
-		// within the window, and the timer answers it otherwise. Without a
-		// hold, deny it now as before.
-		if rt.clientCount() == 0 {
-			if rt.approvalHold > 0 {
-				rt.scheduleAutoDenyAfter(rt.approvalHold)
-			} else {
-				rt.completeApproval(id, false)
-			}
-		}
-
-		select {
-		case approved := <-ch:
-			return approved, nil
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
+		return rt.awaitApproval(ctx,
+			&pendingApproval{kind: "delete", paths: req.Paths, reason: req.Reason},
+			WSMessage{Type: "delete_approval", Paths: req.Paths, Reason: req.Reason})
 	}
 }
 
@@ -789,36 +853,9 @@ func (rt *sessionRuntime) deleteApprover() agent.DeleteApprover {
 // default a dangerous command never runs unless a human allows it.
 func (rt *sessionRuntime) commandApprover() agent.CommandApprover {
 	return func(ctx context.Context, req agent.CommandRequest) (bool, error) {
-		if rt.clientCount() == 0 {
-			return false, nil
-		}
-		id := newApprovalID()
-		ch := make(chan bool, 1)
-
-		rt.approvalMu.Lock()
-		rt.approvals[id] = &pendingApproval{ch: ch, kind: "command", command: req.Command, reason: req.Reason}
-		rt.approvalMu.Unlock()
-
-		defer func() {
-			rt.approvalMu.Lock()
-			delete(rt.approvals, id)
-			rt.approvalMu.Unlock()
-		}()
-
-		rt.broadcast(WSMessage{
-			Type:       "command_approval",
-			ApprovalID: id,
-			Command:    req.Command,
-			Reason:     req.Reason,
-			SessionID:  rt.agent.SessionID,
-		})
-
-		select {
-		case approved := <-ch:
-			return approved, nil
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
+		return rt.awaitApproval(ctx,
+			&pendingApproval{kind: "command", command: req.Command, reason: req.Reason},
+			WSMessage{Type: "command_approval", Command: req.Command, Reason: req.Reason})
 	}
 }
 
@@ -928,6 +965,14 @@ type sessionRegistry struct {
 	// construction; nil when the host has no such work.
 	bgWorkHook func(sessionID string) bool
 
+	// tunnelTap is the non-blocking fan-out tap the homebase tunnel reads
+	// (CONCENTRATOR_PLAN.md §3.4): every broadcast is offered to it, and the
+	// tunnel host forwards turn_end and approval frames as control-stream
+	// events. Buffered, drained with drop-oldest, never blocking: broadcast()
+	// runs while turnMu is held on the turn path, so a tap that waited would
+	// stall a turn. Created once at construction and never closed.
+	tunnelTap chan concentratorEvent
+
 	// change is the broadcast for everything first() depends on: register
 	// (including its cap evictions), remove and setDefault close the current
 	// channel and install a fresh one, so a waiter learns the exact moment the
@@ -1012,6 +1057,7 @@ func newSessionRegistry(maxActive int) *sessionRegistry {
 		agents:           make(map[string]*sessionRuntime),
 		maxActive:        maxActive,
 		parentDeliveries: make(map[string]*steerq.Queue),
+		tunnelTap:        make(chan concentratorEvent, concentratorTapBuffer),
 	}
 }
 
@@ -1654,7 +1700,21 @@ func (s *Server) ShutdownSessions() {
 			continue
 		}
 		rt.stream.cancelInFlight()
-		rt.agent.FlushPending()
+		// cancelInFlight's drain waits on errCh, which the turn goroutine
+		// signals BEFORE it releases turnMu (see startTurnWithResult's defer
+		// order), so a successful drain alone does not prove the turn stopped
+		// writing. Confirm turnMu is free before the final flush: if a stuck
+		// provider/tool still holds it, flushing now would race the turn's own
+		// writes and could lose or corrupt the final state (REVIEW_FINDINGS
+		// #10a). A turn that does not stop within the wait is treated as an
+		// unclean shutdown: skip the flush (do not claim clean shutdown) and
+		// still force-kill background work below.
+		if rt.tryAcquireTurn(wsTurnAcquireWait) {
+			rt.releaseTurn()
+			rt.agent.FlushPending()
+		} else {
+			log.Printf("warning: session %s turn did not drain before shutdown; skipping the final flush to avoid racing it", ids[i])
+		}
 		// Kill background jobs so no command outlives the process.
 		rt.agent.Close()
 		// Shutdown is an explicit teardown: the session's background

@@ -166,6 +166,43 @@
         #global-mode-badge.visible {
             display: inline-block;
         }
+        /* Hub tunnel badge: dot + "hub" beside the connection indicator. Hidden
+           unless the tunnel is enabled; the state (dataset.state) drives the
+           dot colour and the tooltip says connected-as / retrying / the error
+           (CONCENTRATOR_PLAN.md §1.3). */
+        #hub-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            margin-left: 8px;
+            padding: 2px 8px;
+            font-size: 0.7em;
+            font-weight: 600;
+            letter-spacing: 0.03em;
+            color: var(--fg-dim);
+            border: 1px solid var(--border, var(--fg-dim));
+            border-radius: var(--radius-sm);
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        #hub-badge[hidden] { display: none; }
+        .hub-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--fg-dim);
+            flex-shrink: 0;
+        }
+        #hub-badge[data-state="connected"] { color: var(--success); border-color: var(--success); }
+        #hub-badge[data-state="connected"] .hub-dot { background: var(--success); }
+        #hub-badge[data-state="connecting"] .hub-dot,
+        #hub-badge[data-state="retrying"] .hub-dot {
+            background: var(--amber);
+            animation: conn-pulse 1.2s ease-in-out infinite;
+        }
+        #hub-badge[data-state="error"] { color: var(--error); border-color: var(--error); }
+        #hub-badge[data-state="error"] .hub-dot { background: var(--error); }
+
         @keyframes conn-pulse {
             0%, 100% { opacity: 1; }
             50% { opacity: 0.35; }

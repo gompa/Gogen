@@ -10,9 +10,9 @@ import (
 	"gogen/internal/codeindex"
 	"gogen/internal/config"
 	"gogen/internal/contextmgr"
+	"gogen/internal/liveconfig"
 	"gogen/internal/onoff"
 	"gogen/internal/statusdisplay"
-	"gogen/internal/treesitter"
 )
 
 // fieldSpec describes ONE runtime-config option: how its value is extracted
@@ -92,6 +92,45 @@ func intSpec(name string,
 		project: func(r *config.Config, m *WSMessage) { *msg(m) = *cfg(r) },
 		msgGet:  func(m *WSMessage) any { return *msg(m) },
 	}
+}
+
+// optStrSpec builds a string field whose WSMessage side is an optional
+// *string. project always writes a pointer — including to the empty value —
+// so a clear by one tab broadcasts to every tab, while fromMsg treats an
+// absent pointer as the empty string. The accessors are pointers like strSpec.
+func optStrSpec(name string,
+	cfg func(*config.Config) *string,
+	msg func(*WSMessage) **string) fieldSpec {
+	return fieldSpec{
+		name: name,
+		get:  func(r *config.Config) any { return *cfg(r) },
+		set:  func(r *config.Config, v any) { *cfg(r) = v.(string) },
+		fromMsg: func(m *WSMessage) any {
+			if p := *msg(m); p != nil {
+				return *p
+			}
+			return ""
+		},
+		project: func(r *config.Config, m *WSMessage) { *msg(m) = cfg(r) },
+		msgGet: func(m *WSMessage) any {
+			if p := *msg(m); p != nil {
+				return *p
+			}
+			return nil
+		},
+	}
+}
+
+// sharedLiveApply names the applyLive callback a group of config keys shares,
+// so one settings save that carries several keys of a group runs that callback
+// once instead of once per key. The hub tunnel's two settings (the enable
+// toggle and the API key) share one: both restart the tunnel host.
+func sharedLiveApply(key string) string {
+	switch key {
+	case "hubEnabled", "hubAPIKey":
+		return "hub"
+	}
+	return ""
 }
 
 // nonNegInt validates a "must be >= 0" int option.
@@ -191,9 +230,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.CommandSafetyMode },
 			func(m *WSMessage) *string { return &m.CommandSafetyMode })
 		f.normalize = enumNormalize("commandSafety", "blocklist", "allowlist", "off")
-		f.applyLive = func(s *Server, r *config.Config) {
-			s.ws.Exec.SetCommandGuard(r.CommandSafetyMode, agent.ParseAllowlist(r.CommandAllowlist))
-		}
+		f.applyLive = applyLiveKey("commandSafety")
 		f.sample = "allowlist"
 		add(f)
 	}
@@ -202,9 +239,7 @@ func buildConfigFields() map[string]fieldSpec {
 		f := strSpec("commandAllowlist",
 			func(r *config.Config) *string { return &r.CommandAllowlist },
 			func(m *WSMessage) *string { return &m.CommandAllowlist })
-		f.applyLive = func(s *Server, r *config.Config) {
-			s.ws.Exec.SetCommandGuard(r.CommandSafetyMode, agent.ParseAllowlist(r.CommandAllowlist))
-		}
+		f.applyLive = applyLiveKey("commandAllowlist")
 		f.sample = "ls, cat"
 		add(f)
 	}
@@ -214,9 +249,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.DeleteApproval },
 			func(m *WSMessage) *string { return &m.DeleteApproval })
 		f.normalize = enumNormalize("deleteApproval", "required", "off")
-		f.applyLive = func(s *Server, r *config.Config) {
-			s.ws.Exec.SetDeleteApproval(!strings.EqualFold(r.DeleteApproval, "off"))
-		}
+		f.applyLive = applyLiveKey("deleteApproval")
 		f.sample = "off"
 		add(f)
 	}
@@ -230,9 +263,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.CommandApproval },
 			func(m *WSMessage) *string { return &m.CommandApproval })
 		f.normalize = enumNormalize("commandApproval", "required", "off")
-		f.applyLive = func(s *Server, r *config.Config) {
-			s.ws.Exec.SetCommandApproval(!strings.EqualFold(r.CommandApproval, "off"))
-		}
+		f.applyLive = applyLiveKey("commandApproval")
 		f.sample = "required"
 		add(f)
 	}
@@ -242,7 +273,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.CommandSandbox },
 			func(m *WSMessage) *string { return &m.CommandSandbox })
 		f.normalize = enumNormalize("commandSandbox", "off", "bwrap")
-		f.applyLive = func(s *Server, r *config.Config) { s.ws.Exec.SetSandbox(r.CommandSandbox) }
+		f.applyLive = applyLiveKey("commandSandbox")
 		f.sample = "bwrap"
 		add(f)
 	}
@@ -252,10 +283,17 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *int { return &r.CommandIdleTimeoutSecs },
 			func(m *WSMessage) *int { return &m.CommandIdleTimeoutSecs })
 		f.normalize = nonNegInt("commandIdleTimeoutSecs")
-		f.applyLive = func(s *Server, r *config.Config) {
-			s.ws.Exec.SetIdleTimeout(config.SecondsDuration(r.CommandIdleTimeoutSecs))
-		}
+		f.applyLive = applyLiveKey("commandIdleTimeoutSecs")
 		f.sample = 45
+		add(f)
+	}
+	{
+		f := intSpec("commandMaxDurationSecs",
+			func(r *config.Config) *int { return &r.CommandMaxDurationSecs },
+			func(m *WSMessage) *int { return &m.CommandMaxDurationSecs })
+		f.normalize = nonNegInt("commandMaxDurationSecs")
+		f.applyLive = applyLiveKey("commandMaxDurationSecs")
+		f.sample = 600
 		add(f)
 	}
 
@@ -271,7 +309,7 @@ func buildConfigFields() map[string]fieldSpec {
 				m.ContextManagement = config.ContextManagementManual // legacy config; don't rewrite the overlay
 			}
 		}
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.ContextManagement = r.ContextManagement }
+		f.setContext = liveconfig.ContextField("contextManagement")
 		f.applyLive = (*Server).applyToolOutputCap
 		f.sample = config.ContextManagementCustom
 		add(f)
@@ -288,7 +326,7 @@ func buildConfigFields() map[string]fieldSpec {
 			}
 			return keys, ""
 		}
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.ContextOverrides = r.ContextOverrides }
+		f.setContext = liveconfig.ContextField("contextOverrides")
 		f.applyLive = (*Server).applyToolOutputCap
 		f.sample = "compact_threshold,smart_compact"
 		add(f)
@@ -299,15 +337,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *int { return &r.ContextLimit },
 			func(m *WSMessage) *int { return &m.ContextLimitConfig })
 		f.normalize = nonNegInt("contextLimit")
-		f.applyLive = func(s *Server, r *config.Config) {
-			// An explicit save pins even when the number matches the detected
-			// window. A zero clears the pin; never feed a detected limit back.
-			for _, rt := range s.registry.runtimes() {
-				if mgr := rt.agent.Context; mgr != nil {
-					mgr.SetConfiguredLimit(r.ContextLimit)
-				}
-			}
-		}
+		f.applyLive = applyLiveKey("contextLimit")
 		f.sample = 20000
 		add(f)
 	}
@@ -327,7 +357,7 @@ func buildConfigFields() map[string]fieldSpec {
 				}
 				return x, ""
 			},
-			setContext: func(next *contextmgr.Settings, r *config.Config) { next.CompactThreshold = r.CompactThreshold },
+			setContext: liveconfig.ContextField("compactThreshold"),
 			sample:     0.5,
 		}
 		add(f)
@@ -338,9 +368,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *int { return &r.CompactKeepRecentMessages },
 			func(m *WSMessage) *int { return &m.CompactKeepRecentMessages })
 		f.normalize = nonNegInt("compactKeepRecentMessages")
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) {
-			next.CompactKeepRecentMessages = r.CompactKeepRecentMessages
-		}
+		f.setContext = liveconfig.ContextField("compactKeepRecentMessages")
 		f.sample = 3
 		add(f)
 	}
@@ -350,7 +378,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *int { return &r.MaxToolResultBytes },
 			func(m *WSMessage) *int { return &m.MaxToolResultBytes })
 		f.normalize = nonNegInt("maxToolResultBytes")
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.MaxToolResultBytes = r.MaxToolResultBytes }
+		f.setContext = liveconfig.ContextField("maxToolResultBytes")
 		f.applyLive = (*Server).applyToolOutputCap
 		f.sample = 65536
 		add(f)
@@ -365,9 +393,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.OutputSpill },
 			func(m *WSMessage) *string { return &m.OutputSpill })
 		f.normalize = onOffNormalize("outputSpill")
-		f.applyLive = func(s *Server, r *config.Config) {
-			agent.ConfigureOutputSpill(onoff.Enabled(r.OutputSpill))
-		}
+		f.applyLive = applyLiveKey("outputSpill")
 		f.sample = "off"
 		add(f)
 	}
@@ -377,7 +403,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *int { return &r.CompactReserveTokens },
 			func(m *WSMessage) *int { return &m.CompactReserveTokens })
 		f.normalize = nonNegInt("compactReserveTokens")
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.CompactReserveTokens = r.CompactReserveTokens }
+		f.setContext = liveconfig.ContextField("compactReserveTokens")
 		f.sample = 1000
 		add(f)
 	}
@@ -387,7 +413,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.CompactLastResort },
 			func(m *WSMessage) *string { return &m.CompactLastResort })
 		f.normalize = enumNormalize("compactLastResort", "condense", "error")
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.CompactLastResort = r.CompactLastResort }
+		f.setContext = liveconfig.ContextField("compactLastResort")
 		f.sample = "error"
 		add(f)
 	}
@@ -397,7 +423,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.SmartCompact },
 			func(m *WSMessage) *string { return &m.SmartCompact })
 		f.normalize = onOffNormalize("smartCompact")
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.SmartCompact = onoff.Enabled(r.SmartCompact) }
+		f.setContext = liveconfig.ContextField("smartCompact")
 		f.sample = "on"
 		add(f)
 	}
@@ -408,7 +434,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.ContextMode },
 			func(m *WSMessage) *string { return &m.ContextMode })
 		f.normalize = enumNormalize("contextMode", config.DefaultContextMode, config.ContextModeDeepDive)
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.DeepDive = r.DeepDiveContext() }
+		f.setContext = liveconfig.ContextField("contextMode")
 		f.sample = config.ContextModeDeepDive
 		add(f)
 	}
@@ -419,9 +445,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.WebFetch },
 			func(m *WSMessage) *string { return &m.WebFetch })
 		f.normalize = onOffNormalize("webFetch")
-		f.applyLive = func(s *Server, r *config.Config) {
-			agent.ConfigureWebFetch(onoff.Enabled(r.WebFetch), r.WebFetchMode, r.WebAllowedDomains)
-		}
+		f.applyLive = applyLiveKey("webFetch")
 		f.sample = "off"
 		add(f)
 	}
@@ -431,9 +455,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.WebSearch },
 			func(m *WSMessage) *string { return &m.WebSearch })
 		f.normalize = onOffNormalize("webSearch")
-		f.applyLive = func(s *Server, r *config.Config) {
-			agent.ConfigureWebSearchEnabled(onoff.Enabled(r.WebSearch))
-		}
+		f.applyLive = applyLiveKey("webSearch")
 		f.sample = "off"
 		add(f)
 	}
@@ -443,9 +465,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.WebSearchBackend },
 			func(m *WSMessage) *string { return &m.WebSearchBackend })
 		f.normalize = enumNormalize("webSearchBackend", "brave", "")
-		f.applyLive = func(s *Server, r *config.Config) {
-			agent.ConfigureWebSearch(r.WebSearchBackend, r.WebSearchAPIKey)
-		}
+		f.applyLive = applyLiveKey("webSearchBackend")
 		f.sample = "brave"
 		add(f)
 	}
@@ -457,9 +477,7 @@ func buildConfigFields() map[string]fieldSpec {
 		// The key itself is never pushed — only the set flag.
 		f.project = func(r *config.Config, m *WSMessage) { m.WebSearchAPIKeySet = r.WebSearchAPIKey != "" }
 		f.msgGet = func(m *WSMessage) any { return m.WebSearchAPIKeySet }
-		f.applyLive = func(s *Server, r *config.Config) {
-			agent.ConfigureWebSearch(r.WebSearchBackend, r.WebSearchAPIKey)
-		}
+		f.applyLive = applyLiveKey("webSearchBackend")
 		f.sample = "key"
 		add(f)
 	}
@@ -468,9 +486,7 @@ func buildConfigFields() map[string]fieldSpec {
 		f := strSpec("webAllowedDomains",
 			func(r *config.Config) *string { return &r.WebAllowedDomains },
 			func(m *WSMessage) *string { return &m.WebAllowedDomains })
-		f.applyLive = func(s *Server, r *config.Config) {
-			agent.ConfigureWebFetch(onoff.Enabled(r.WebFetch), r.WebFetchMode, r.WebAllowedDomains)
-		}
+		f.applyLive = applyLiveKey("webFetch")
 		f.sample = "example.com"
 		add(f)
 	}
@@ -479,9 +495,7 @@ func buildConfigFields() map[string]fieldSpec {
 		f := strSpec("webFetchMode",
 			func(r *config.Config) *string { return &r.WebFetchMode },
 			func(m *WSMessage) *string { return &m.WebFetchMode })
-		f.applyLive = func(s *Server, r *config.Config) {
-			agent.ConfigureWebFetch(onoff.Enabled(r.WebFetch), r.WebFetchMode, r.WebAllowedDomains)
-		}
+		f.applyLive = applyLiveKey("webFetch")
 		f.sample = "https"
 		add(f)
 	}
@@ -491,9 +505,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.TreeSitter },
 			func(m *WSMessage) *string { return &m.TreeSitter })
 		f.normalize = onOffNormalize("treesitter")
-		f.applyLive = func(s *Server, r *config.Config) {
-			treesitter.Configure(onoff.Enabled(r.TreeSitter), r.TreeSitterLangs)
-		}
+		f.applyLive = applyLiveKey("treesitter")
 		f.sample = "off"
 		add(f)
 	}
@@ -502,9 +514,7 @@ func buildConfigFields() map[string]fieldSpec {
 		f := strSpec("treesitterLangs",
 			func(r *config.Config) *string { return &r.TreeSitterLangs },
 			func(m *WSMessage) *string { return &m.TreeSitterLangs })
-		f.applyLive = func(s *Server, r *config.Config) {
-			treesitter.Configure(onoff.Enabled(r.TreeSitter), r.TreeSitterLangs)
-		}
+		f.applyLive = applyLiveKey("treesitter")
 		f.sample = "go"
 		add(f)
 	}
@@ -513,7 +523,7 @@ func buildConfigFields() map[string]fieldSpec {
 		f := strSpec("preserveReasoning",
 			func(r *config.Config) *string { return &r.PreserveReasoning },
 			func(m *WSMessage) *string { return &m.PreserveReasoning })
-		f.applyLive = func(s *Server, r *config.Config) { s.applyPreserveReasoningToAll(r.PreserveReasoning) }
+		f.applyLive = applyLiveKey("preserveReasoning")
 		f.sample = "on"
 		add(f)
 	}
@@ -617,12 +627,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *int { return &r.SessionMaxCount },
 			func(m *WSMessage) *int { return &m.SessionMaxCount })
 		f.normalize = nonNegInt("sessionMaxCount")
-		f.applyLive = func(s *Server, r *config.Config) {
-			if s.ws.Store != nil {
-				s.ws.Store.SetRetention(r.SessionMaxCount, r.SessionMaxAgeDays)
-				s.pruneSessions()
-			}
-		}
+		f.applyLive = applyLiveKey("sessionMaxCount")
 		f.sample = 4
 		add(f)
 	}
@@ -640,12 +645,7 @@ func buildConfigFields() map[string]fieldSpec {
 			}
 			return n, ""
 		}
-		f.applyLive = func(s *Server, r *config.Config) {
-			if s.ws.Store != nil {
-				s.ws.Store.SetRetention(r.SessionMaxCount, r.SessionMaxAgeDays)
-				s.pruneSessions()
-			}
-		}
+		f.applyLive = applyLiveKey("sessionMaxCount")
 		f.sample = 9
 		add(f)
 	}
@@ -672,7 +672,7 @@ func buildConfigFields() map[string]fieldSpec {
 		f.normalize = nonNegInt("boardMaxItems")
 		f.project = func(r *config.Config, m *WSMessage) { m.BoardMaxItems = r.BoardItemLimit() }
 		f.msgGet = func(m *WSMessage) any { return m.BoardMaxItems }
-		f.applyLive = func(s *Server, r *config.Config) { s.ws.applyBoardItemLimit() }
+		f.applyLive = applyLiveKey("boardMaxItems")
 		f.sample = 50
 		add(f)
 	}
@@ -685,6 +685,45 @@ func buildConfigFields() map[string]fieldSpec {
 		f.project = func(r *config.Config, m *WSMessage) { m.ReviewAgentMaxRounds = r.ReviewRoundsLimit() }
 		f.msgGet = func(m *WSMessage) any { return m.ReviewAgentMaxRounds }
 		f.sample = 3
+		add(f)
+	}
+
+	// --- hub tunnel --------------------------------------------------------
+	// The two settings the Hub tab owns. Both apply LIVE (the settings save
+	// restarts the tunnel host, see concentrator_host.go), so enabling,
+	// disabling and pasting a key never needs a restart. The hub endpoint is
+	// built in (config.DefaultHubURL) and has no setting.
+	{
+		f := strSpec("hubEnabled",
+			func(r *config.Config) *string { return &r.HubEnabled },
+			func(m *WSMessage) *string { return &m.HubEnabled })
+		f.normalize = onOffNormalize("hubEnabled")
+		// Pushed as the EFFECTIVE state: --hub / GOGEN_HUB turns the tunnel
+		// on for this run whatever hub_enabled says, so the select shows what
+		// the tunnel will actually do (and is greyed out while forced).
+		f.project = func(r *config.Config, m *WSMessage) {
+			m.HubEnabled = onOff(r.HubActive())
+		}
+		f.applyLive = func(s *Server, _ *config.Config) { s.applyConcentratorLive() }
+		f.sample = "on"
+		add(f)
+	}
+
+	{
+		f := strSpec("hubAPIKey",
+			func(r *config.Config) *string { return &r.HubKey },
+			func(m *WSMessage) *string { return &m.HubAPIKey })
+		// The key itself is never pushed — only the set flag (the
+		// webAuthTokenSet pattern). An explicit empty value clears it.
+		f.project = func(r *config.Config, m *WSMessage) {
+			m.HubAPIKeySet = strings.TrimSpace(r.HubKey) != ""
+		}
+		f.msgGet = func(m *WSMessage) any { return m.HubAPIKeySet }
+		f.applyLive = func(s *Server, _ *config.Config) { s.applyConcentratorLive() }
+		// Like web_auth_token: user-entered, so the save forces the 0600
+		// secret write and the key survives the restart it is meant for.
+		f.forceSecrets = true
+		f.sample = "gb_keyid_secret"
 		add(f)
 	}
 
@@ -821,151 +860,87 @@ func buildConfigFields() map[string]fieldSpec {
 
 	// --- subagents ----------------------------------------------------------
 	{
-		f := fieldSpec{
-			name: "subagentModel",
-			get:  func(r *config.Config) any { return r.SubagentModel },
-			set:  func(r *config.Config, v any) { r.SubagentModel = v.(string) },
-			fromMsg: func(m *WSMessage) any {
-				if m.SubagentModel == nil {
-					return ""
-				}
-				return *m.SubagentModel
-			},
-			// The default model for spawned subagents; empty clears back to
-			// "inherit the parent's model". Any model id string is accepted —
-			// catalog validation is fail-open at spawn time (the spawner
-			// falls back to the workspace default when unselectable).
-			normalize: func(v any) (any, string) {
-				raw := v.(string)
-				val := strings.TrimSpace(raw)
-				if raw != "" && val == "" {
-					return nil, "Error: subagentModel must be a model id or empty (inherit)"
-				}
-				return val, ""
-			},
-			// Pointer so config pushes always carry it — including the empty
-			// "inherit" state a clear by one tab must broadcast to every tab.
-			project: func(r *config.Config, m *WSMessage) { m.SubagentModel = &r.SubagentModel },
-			msgGet: func(m *WSMessage) any {
-				if m.SubagentModel == nil {
-					return nil
-				}
-				return *m.SubagentModel
-			},
-			sample: "gpt-4o-mini",
+		f := optStrSpec("subagentModel",
+			func(r *config.Config) *string { return &r.SubagentModel },
+			func(m *WSMessage) **string { return &m.SubagentModel })
+		// The default model for spawned subagents; empty clears back to
+		// "inherit the parent's model". Any model id string is accepted —
+		// catalog validation is fail-open at spawn time (the spawner
+		// falls back to the workspace default when unselectable).
+		f.normalize = func(v any) (any, string) {
+			raw := v.(string)
+			val := strings.TrimSpace(raw)
+			if raw != "" && val == "" {
+				return nil, "Error: subagentModel must be a model id or empty (inherit)"
+			}
+			return val, ""
 		}
+		f.sample = "gpt-4o-mini"
 		add(f)
 	}
 
 	// --- board auto-review agent --------------------------------------------
 	{
-		f := fieldSpec{
-			name: "reviewAgentModel",
-			get:  func(r *config.Config) any { return r.ReviewAgentModel },
-			set:  func(r *config.Config, v any) { r.ReviewAgentModel = v.(string) },
-			fromMsg: func(m *WSMessage) any {
-				if m.ReviewAgentModel == nil {
-					return ""
-				}
-				return *m.ReviewAgentModel
-			},
-			// The default model for auto review sessions; empty clears back
-			// to the cascade (the ticket's own override, then the workspace
-			// default). Any model id string is accepted — catalog validation
-			// is fail-open at review-start time (the cascade falls through to
-			// the workspace default when unselectable).
-			normalize: func(v any) (any, string) {
-				raw := v.(string)
-				val := strings.TrimSpace(raw)
-				if raw != "" && val == "" {
-					return nil, "Error: reviewAgentModel must be a model id or empty (cascade)"
-				}
-				return val, ""
-			},
-			// Pointer so config pushes always carry it — including the empty
-			// "cascade" state a clear by one tab must broadcast to every tab.
-			project: func(r *config.Config, m *WSMessage) { m.ReviewAgentModel = &r.ReviewAgentModel },
-			msgGet: func(m *WSMessage) any {
-				if m.ReviewAgentModel == nil {
-					return nil
-				}
-				return *m.ReviewAgentModel
-			},
-			sample: "gpt-4o-mini",
+		f := optStrSpec("reviewAgentModel",
+			func(r *config.Config) *string { return &r.ReviewAgentModel },
+			func(m *WSMessage) **string { return &m.ReviewAgentModel })
+		// The default model for auto review sessions; empty clears back
+		// to the cascade (the ticket's own override, then the workspace
+		// default). Any model id string is accepted — catalog validation
+		// is fail-open at review-start time (the cascade falls through to
+		// the workspace default when unselectable).
+		f.normalize = func(v any) (any, string) {
+			raw := v.(string)
+			val := strings.TrimSpace(raw)
+			if raw != "" && val == "" {
+				return nil, "Error: reviewAgentModel must be a model id or empty (cascade)"
+			}
+			return val, ""
 		}
+		f.sample = "gpt-4o-mini"
 		add(f)
 	}
 
 	{
-		f := fieldSpec{
-			name: "reviewAgentThinkingLevel",
-			get:  func(r *config.Config) any { return r.ReviewAgentThinkingLevel },
-			set:  func(r *config.Config, v any) { r.ReviewAgentThinkingLevel = v.(string) },
-			fromMsg: func(m *WSMessage) any {
-				if m.ReviewAgentThinkingLevel == nil {
-					return ""
-				}
-				return *m.ReviewAgentThinkingLevel
-			},
-			// The reasoning-effort level for auto review sessions; empty
-			// clears back to "inherit the workspace level". Normalized to a
-			// literal reasoning_effort value; validity against the reviewer's
-			// final model is resolved at review start (the per-ticket
-			// override wins, so the server cannot validate it here).
-			normalize: func(v any) (any, string) {
-				raw := v.(string)
-				val := string(agent.NormalizeThinkingLevel(raw))
-				if raw != "" && val == "" {
-					return nil, "Error: reviewAgentThinkingLevel must be a reasoning-effort value or empty (inherit)"
-				}
-				return val, ""
-			},
-			project: func(r *config.Config, m *WSMessage) { m.ReviewAgentThinkingLevel = &r.ReviewAgentThinkingLevel },
-			msgGet: func(m *WSMessage) any {
-				if m.ReviewAgentThinkingLevel == nil {
-					return nil
-				}
-				return *m.ReviewAgentThinkingLevel
-			},
-			sample: "high",
+		f := optStrSpec("reviewAgentThinkingLevel",
+			func(r *config.Config) *string { return &r.ReviewAgentThinkingLevel },
+			func(m *WSMessage) **string { return &m.ReviewAgentThinkingLevel })
+		// The reasoning-effort level for auto review sessions; empty
+		// clears back to "inherit the workspace level". Normalized to a
+		// literal reasoning_effort value; validity against the reviewer's
+		// final model is resolved at review start (the per-ticket
+		// override wins, so the server cannot validate it here).
+		f.normalize = func(v any) (any, string) {
+			raw := v.(string)
+			val := string(agent.NormalizeThinkingLevel(raw))
+			if raw != "" && val == "" {
+				return nil, "Error: reviewAgentThinkingLevel must be a reasoning-effort value or empty (inherit)"
+			}
+			return val, ""
 		}
+		f.sample = "high"
 		add(f)
 	}
 
 	{
-		f := fieldSpec{
-			name: "subagentThinkingLevel",
-			get:  func(r *config.Config) any { return r.SubagentThinkingLevel },
-			set:  func(r *config.Config, v any) { r.SubagentThinkingLevel = v.(string) },
-			fromMsg: func(m *WSMessage) any {
-				if m.SubagentThinkingLevel == nil {
-					return ""
-				}
-				return *m.SubagentThinkingLevel
-			},
-			// The reasoning-effort level for spawned subagents; empty clears
-			// back to "inherit the parent's level". Normalized to a literal
-			// reasoning_effort value; validity against the subagent's final
-			// model is fail-open at spawn time (a value the model does not
-			// accept is omitted — the tool's model argument can override the
-			// configured model, so the server cannot validate it here).
-			normalize: func(v any) (any, string) {
-				raw := v.(string)
-				val := string(agent.NormalizeThinkingLevel(raw))
-				if raw != "" && val == "" {
-					return nil, "Error: subagentThinkingLevel must be a reasoning-effort value or empty (inherit)"
-				}
-				return val, ""
-			},
-			project: func(r *config.Config, m *WSMessage) { m.SubagentThinkingLevel = &r.SubagentThinkingLevel },
-			msgGet: func(m *WSMessage) any {
-				if m.SubagentThinkingLevel == nil {
-					return nil
-				}
-				return *m.SubagentThinkingLevel
-			},
-			sample: "high",
+		f := optStrSpec("subagentThinkingLevel",
+			func(r *config.Config) *string { return &r.SubagentThinkingLevel },
+			func(m *WSMessage) **string { return &m.SubagentThinkingLevel })
+		// The reasoning-effort level for spawned subagents; empty clears
+		// back to "inherit the parent's level". Normalized to a literal
+		// reasoning_effort value; validity against the subagent's final
+		// model is fail-open at spawn time (a value the model does not
+		// accept is omitted — the tool's model argument can override the
+		// configured model, so the server cannot validate it here).
+		f.normalize = func(v any) (any, string) {
+			raw := v.(string)
+			val := string(agent.NormalizeThinkingLevel(raw))
+			if raw != "" && val == "" {
+				return nil, "Error: subagentThinkingLevel must be a reasoning-effort value or empty (inherit)"
+			}
+			return val, ""
 		}
+		f.sample = "high"
 		add(f)
 	}
 
@@ -1037,7 +1012,7 @@ func buildConfigFields() map[string]fieldSpec {
 		// AGENTS.md/CLAUDE.md section from its CURRENT working dir (enabling
 		// without the refresh would leave the section empty until the next
 		// working-dir change).
-		f.applyLive = func(s *Server, r *config.Config) { s.applyAgentInstructionsToAll(r) }
+		f.applyLive = applyLiveKey("agentInstructions")
 		f.sample = "on"
 		add(f)
 	}
@@ -1060,7 +1035,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(m *WSMessage) *string { return &m.JoinQueued })
 		f.normalize = onOffNormalize("joinQueued")
 		// Live: every runtime's drain reads the workspace flag at its next pop.
-		f.applyLive = func(s *Server, r *config.Config) { s.ws.SetJoinQueued(r.JoinQueuedEnabled()) }
+		f.applyLive = applyLiveKey("joinQueued")
 		f.sample = "on"
 		add(f)
 	}
@@ -1073,7 +1048,7 @@ func buildConfigFields() map[string]fieldSpec {
 		f.normalize = func(v any) (any, string) { return strings.TrimSpace(v.(string)), "" }
 		// Empty stops the watch and drops search_meaning. A name starts the
 		// watch again when the feature and the watch switch allow it.
-		f.applyLive = func(s *Server, r *config.Config) { s.ws.SyncCodeIndexWatch() }
+		f.applyLive = applyLiveKey("codeIndexProvider")
 		f.sample = "embed"
 		add(f)
 	}
@@ -1153,7 +1128,7 @@ func buildConfigFields() map[string]fieldSpec {
 			}
 		},
 		msgGet:    func(m *WSMessage) any { return m.CodeIndexWatch },
-		applyLive: func(s *Server, r *config.Config) { s.ws.SyncCodeIndexWatch() },
+		applyLive: applyLiveKey("codeIndexWatch"),
 		sample:    "off",
 	})
 	add(fieldSpec{
@@ -1199,7 +1174,7 @@ func buildConfigFields() map[string]fieldSpec {
 		// Trimmed only: the command line itself is free text (flags, paths),
 		// and "" means "auto-detect".
 		f.normalize = func(v any) (any, string) { return strings.TrimSpace(v.(string)), "" }
-		f.applyLive = func(s *Server, r *config.Config) { s.applyTestLintCommandsToAll(r) }
+		f.applyLive = applyLiveKey("testCommand")
 		f.sample = "make test"
 		add(f)
 	}
@@ -1209,7 +1184,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(r *config.Config) *string { return &r.LintCommand },
 			func(m *WSMessage) *string { return &m.LintCommand })
 		f.normalize = func(v any) (any, string) { return strings.TrimSpace(v.(string)), "" }
-		f.applyLive = func(s *Server, r *config.Config) { s.applyTestLintCommandsToAll(r) }
+		f.applyLive = applyLiveKey("testCommand")
 		f.sample = "make vet"
 		add(f)
 	}

@@ -147,14 +147,14 @@ func TestRuntimeContextManagementViaWS(t *testing.T) {
 	cfg = readUntil(t, conn, 5*time.Second, func(m WSMessage) bool {
 		return len(m.ConfigFields) == 0 && m.ContextManagement == "auto"
 	})
-	if cfg.ContextLimit != 0 || cfg.ProvisionalLimit != a.Context.BudgetLimit() || cfg.ReserveTokens != a.Context.EffectiveSettings().CompactReserveTokens {
+	if cfg.ContextLimit != testContextLimit || cfg.ProvisionalLimit != 0 || cfg.ReserveTokens != a.Context.EffectiveSettings().CompactReserveTokens {
 		t.Fatalf("live auto budget = %d, provisional %d, reserve %d", cfg.ContextLimit, cfg.ProvisionalLimit, cfg.ReserveTokens)
 	}
 	if live := s.ws.GetRuntimeConfig(); live.ContextLimit != 20000 || live.MaxToolResultBytes != 1024 {
 		t.Fatalf("auto overlay = limit %d bytes %d, want retained 20000/1024", live.ContextLimit, live.MaxToolResultBytes)
 	}
-	if snap := a.Context.Snapshot(nil, nil); snap.LimitResolved {
-		t.Fatalf("auto mode still resolved: %+v", snap)
+	if snap := a.Context.Snapshot(nil, nil); !snap.LimitResolved || snap.Limit != testContextLimit {
+		t.Fatalf("auto mode did not re-resolve the provider window: %+v", snap)
 	}
 	eff := a.Context.EffectiveSettings()
 	if eff.MaxToolResultBytes == 1024 {

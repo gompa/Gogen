@@ -1,6 +1,8 @@
 package server
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -186,5 +188,67 @@ func TestBoardUpdateAndBlockViaWS(t *testing.T) {
 	resp := readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "notice" })
 	if resp.Success || resp.Kind != "board" || !strings.Contains(resp.Content, "block reason is required") {
 		t.Fatalf("empty block reason notice = %+v", resp)
+	}
+}
+
+// TestBoardIDPathTraversalViaWS pins the websocket boundary of the fix for
+// REVIEW_FINDINGS #1: board_op forwards a client-controlled id string straight
+// to the manager, so ids like "../sessions/victim" or an absolute path must be
+// rejected (error notice, no broadcast) and the out-of-board JSON file must
+// survive.
+func TestBoardIDPathTraversalViaWS(t *testing.T) {
+	dir := t.TempDir()
+	stub := newBlockingStub()
+	s, _, _ := newContinuationServer(t, stub, dir)
+	srv := startWSServer(t, s)
+	defer srv.Close()
+
+	// A JSON file outside the board directory that the traversal would target.
+	sessionDir := filepath.Join(dir, ".gogen", "sessions")
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(sessionDir, "victim.json")
+	if err := os.WriteFile(victim, []byte(`{"id":"victim","title":"precious","status":"backlog"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	conn := dialWS(t, srv, "/ws")
+	defer conn.Close()
+	readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "session_state" })
+	cfg := readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "config" })
+	sid := cfg.SessionID
+	_ = readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "config" && m.SessionID == sid })
+
+	if err := conn.WriteJSON(WSMessage{Type: "config", Board: "on", SessionID: sid}); err != nil {
+		t.Fatalf("send board on: %v", err)
+	}
+	_ = readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "config" && m.Board == "on" })
+
+	badIDs := []string{
+		"../sessions/victim",
+		filepath.Join(sessionDir, "victim"),
+		"../../etc/passwd",
+		"1/../sessions/victim",
+	}
+	for _, id := range badIDs {
+		t.Run(id, func(t *testing.T) {
+			if err := conn.WriteJSON(WSMessage{Type: "board_op", BoardOp: &BoardOpRequest{Action: "remove", ID: id}}); err != nil {
+				t.Fatalf("send remove %q: %v", id, err)
+			}
+			resp := readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "notice" })
+			if resp.Success || resp.Kind != "board" {
+				t.Fatalf("traversal id %q should be rejected, got %+v", id, resp)
+			}
+		})
+	}
+
+	// The victim file is untouched.
+	got, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatalf("victim file was deleted: %v", err)
+	}
+	if !strings.Contains(string(got), "precious") {
+		t.Fatalf("victim file was modified: %s", got)
 	}
 }

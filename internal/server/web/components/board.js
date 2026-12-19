@@ -23,10 +23,10 @@
 //                                   sidebar/transcript use (app.js passes
 //                                   it, like it does for sessions.js)
 
-import { createPopover } from '/components/popover.js';
-import { icon } from '/components/icons.js';
-import { createModelThinkingPicker } from '/components/model-picker.js';
-import { storageGet, storageSet } from '/components/storage.js';
+import { createPopover } from './popover.js';
+import { icon } from './icons.js';
+import { createModelThinkingPicker } from './model-picker.js';
+import { storageGet, storageSet } from './storage.js';
 
 let deps = null;
 

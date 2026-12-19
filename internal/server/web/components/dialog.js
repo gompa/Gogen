@@ -26,7 +26,7 @@
 // web-harness.js) evals this module directly — editor.js is stubbed
 // there — which is why the shared wiring lives in its own module.
 
-import { openModal, closeModal } from '/editor.js';
+import { openModal, closeModal } from '../editor.js';
 
 // `opts.confirm` / `opts.cancel` accept a button element or the button's
 // document-wide id (the dialogs' buttons are static index.html markup).

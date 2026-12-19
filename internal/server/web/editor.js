@@ -1,39 +1,42 @@
 // Monaco editor workspace for GoGen web UI.
 // DOMPurify here is the SAME module instance components/markdown.js imports:
-// both use this identical root-absolute specifier, and the ESM module map is
-// keyed by resolved URL, so the editor path adds no second fetch/evaluation
+// both resolve to the same URL, and the ESM module map is keyed by resolved
+// URL, so the editor path adds no second fetch/evaluation
 // of the 28.8 KB (≈11 KB gzip) vendor file. It is needed for the sanitized
 // Monaco colorize output (cachedColorize / enqueueColorize), and the chat
 // path needs it anyway (markdown.js sanitizes every message body), so it
 // stays a static import rather than a lazy one. See index.html's
 // modulepreload hint and scripts/test_modulepreload.js (board #101).
-import DOMPurify from '/vendor/dompurify.esm.js';
+import DOMPurify from './vendor/dompurify.esm.js';
 // Shared decision-dialog plumbing (components/dialog.js). It imports this
 // module's openModal/closeModal — a safe ESM cycle, see dialog.js's header.
-import { openDialog } from '/components/dialog.js';
+import { openDialog } from './components/dialog.js';
 // Safe localStorage access (see storage.js): reads of persisted prefs below
 // run at module top level, where an unguarded access would throw in a
 // storage-blocked browser and abort the import graph.
-import { storageGet, storageSet } from '/components/storage.js';
+import { storageGet, storageSet } from './components/storage.js';
 
 let monaco = null;
+
+// Asset URLs resolve against the document, not the origin root, so the UI also
+// works when it is served under a path prefix (e.g. /i/<id>/).
+const MONACO_BASE = new URL('monaco/', document.baseURI).href;
 
 // Must be set before any editor/worker is created.
 self.MonacoEnvironment = {
   getWorker(_workerId, label) {
     const map = {
-      json: '/monaco/json.worker.js',
-      css: '/monaco/css.worker.js',
-      scss: '/monaco/css.worker.js',
-      less: '/monaco/css.worker.js',
-      html: '/monaco/html.worker.js',
-      handlebars: '/monaco/html.worker.js',
-      razor: '/monaco/html.worker.js',
-      typescript: '/monaco/ts.worker.js',
-      javascript: '/monaco/ts.worker.js',
+      json: 'json.worker.js',
+      css: 'css.worker.js',
+      scss: 'css.worker.js',
+      less: 'css.worker.js',
+      html: 'html.worker.js',
+      handlebars: 'html.worker.js',
+      razor: 'html.worker.js',
+      typescript: 'ts.worker.js',
+      javascript: 'ts.worker.js',
     };
-    const url = map[label] || '/monaco/editor.worker.js';
-    return new Worker(url, { type: 'module' });
+    return new Worker(MONACO_BASE + (map[label] || 'editor.worker.js'), { type: 'module' });
   },
 };
 
@@ -209,8 +212,11 @@ export function handleServerMessage(data) {
 let editorReconnectTimer = null;
 
 function editorSocketURL() {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws/editor`;
+  // Against the document, not the origin root: under a path prefix
+  // (homebase /i/<id>/) the socket lives at <prefix>/ws/editor.
+  const u = new URL('ws/editor', document.baseURI);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  return u.href;
 }
 
 /**
@@ -308,7 +314,7 @@ export async function initMonaco() {
       const link = document.createElement('link');
       link.id = 'monaco-editor-css';
       link.rel = 'stylesheet';
-      link.href = '/monaco/editor.main.css';
+      link.href = MONACO_BASE + 'editor.main.css';
       cssPromise = new Promise((resolve) => {
         link.onload = () => resolve();
         link.onerror = () => resolve(); // proceed anyway on error
@@ -318,7 +324,7 @@ export async function initMonaco() {
       document.head.appendChild(link);
     }
     // Start the JS download in parallel but don't proceed until CSS is ready.
-    const jsPromise = import('/monaco/editor.bundle.js');
+    const jsPromise = import(MONACO_BASE + 'editor.bundle.js');
     await cssPromise;
     const mod = await jsPromise;
     monaco = mod.default;

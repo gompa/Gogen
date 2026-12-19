@@ -3,11 +3,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"gogen/internal/agent"
@@ -133,10 +137,21 @@ func (s *Server) fsList(path string) ([]FSEntry, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("path is not a directory: %s", path)
 	}
-	entries, err := os.ReadDir(secure)
+	// Bound the directory read: os.ReadDir loads EVERY entry before this loop
+	// stopped at fsListMaxEntries, so a huge directory was fully buffered in
+	// memory first (REVIEW_FINDINGS #8). File.ReadDir(n) reads at most n entries.
+	f, err := os.Open(secure)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	entries, err := f.ReadDir(fsListMaxEntries)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	// File.ReadDir yields directory order; sort the bounded subset so listings
+	// stay stable, matching the previous os.ReadDir ordering.
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	out := make([]FSEntry, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
@@ -150,15 +165,14 @@ func (s *Server) fsList(path string) ([]FSEntry, error) {
 			rel = filepath.ToSlash(name)
 		}
 		out = append(out, FSEntry{Name: name, Path: rel, IsDir: entry.IsDir()})
-		if len(out) >= fsListMaxEntries {
-			break
-		}
 	}
 	return out, nil
 }
 
 func (s *Server) fsRead(path string) (content, language string, err error) {
-	data, err := s.ws.Exec.ReadFileRawBytes(path)
+	// Bounded read: a file over fsReadMaxBytes is rejected from its stat, not
+	// after buffering the whole (possibly huge) file (REVIEW_FINDINGS #8).
+	data, err := s.ws.Exec.ReadFileRawBytesLimit(path, fsReadMaxBytes)
 	if err != nil {
 		return "", "", err
 	}
@@ -430,7 +444,9 @@ func (s *Server) gitFileDiff(ctx context.Context, path string) (original, modifi
 }
 
 func readWorkingTreeText(exec *agent.Executor, path string) (string, error) {
-	data, err := exec.ReadFileRawBytes(path)
+	// Bounded read (REVIEW_FINDINGS #8): reject an oversized working-tree file
+	// from its stat instead of buffering it whole.
+	data, err := exec.ReadFileRawBytesLimit(path, fsReadMaxBytes)
 	if err != nil {
 		if os.IsNotExist(err) || strings.Contains(strings.ToLower(err.Error()), "no such file") {
 			return "", nil
@@ -448,18 +464,63 @@ func gitShowHEAD(ctx context.Context, exec *agent.Executor, path string) (string
 	if err != nil {
 		return "", err
 	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
+	// Bound git's output: CombinedOutput buffered the whole blob (a huge file at
+	// HEAD) before the size check below. A capped writer stops buffering past
+	// fsReadMaxBytes and signals overflow; stdout and stderr share the writer
+	// exactly as CombinedOutput does (REVIEW_FINDINGS #8).
+	out := &boundedBuffer{max: int64(fsReadMaxBytes)}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	runErr := cmd.Run()
+	if out.overflow {
+		return "", fmt.Errorf("file too large (> %d bytes)", fsReadMaxBytes)
+	}
+	if runErr != nil {
+		msg := strings.TrimSpace(out.buf.String())
 		if msg == "" {
-			msg = err.Error()
+			msg = runErr.Error()
 		}
 		return "", fmt.Errorf("%s", msg)
 	}
-	if err := validateTextFile(out, fsReadMaxBytes); err != nil {
+	data := out.buf.Bytes()
+	if err := validateTextFile(data, fsReadMaxBytes); err != nil {
 		return "", err
 	}
-	return string(out), nil
+	return string(data), nil
+}
+
+// errOutputTooLarge signals a boundedBuffer overflow; returning it from Write
+// makes os/exec stop copying and tear the command down (git receives SIGPIPE),
+// so an oversized blob is never fully buffered (REVIEW_FINDINGS #8).
+var errOutputTooLarge = errors.New("output too large")
+
+// boundedBuffer collects at most max bytes and flags (then discards) the rest.
+// It is safe for concurrent writes so it can back both stdout and stderr.
+type boundedBuffer struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	max      int64
+	overflow bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.overflow {
+		return len(p), nil
+	}
+	remain := b.max - int64(b.buf.Len())
+	if int64(len(p)) <= remain {
+		_, _ = b.buf.Write(p)
+		return len(p), nil
+	}
+	if remain > 0 {
+		_, _ = b.buf.Write(p[:remain])
+	}
+	b.overflow = true
+	// Report the full length (not a short write) but return an error so the
+	// exec copy loop stops.
+	return len(p), errOutputTooLarge
 }
 
 func isGitMissingPath(err error) bool {

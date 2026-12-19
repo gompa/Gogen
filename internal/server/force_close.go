@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log"
 	"net/http"
 )
 
@@ -31,6 +32,11 @@ func (s *Server) ForceClose() {
 		_ = srv.Close()
 	}
 	if s != nil {
-		s.WaitWSHandlers(wsHandlerDrainWait)
+		// Report when handlers do not all exit in time instead of claiming a
+		// clean teardown: a late handler may still be detaching sessions while
+		// the caller's final flush runs (REVIEW_FINDINGS #10a).
+		if !s.WaitWSHandlers(wsHandlerDrainWait) {
+			log.Printf("warning: web shutdown: WebSocket handlers did not all exit within %s; a late handler may still be detaching sessions", wsHandlerDrainWait)
+		}
 	}
 }

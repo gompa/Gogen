@@ -67,12 +67,13 @@ func (s *Server) handleWSWorkingDir(ws *wsConn, ctx context.Context, pane **sess
 			}
 			return
 		}
-		cfg := agentConfigMsgBasic(a)
 		paneRT.turnMu.RUnlock()
 		// This reader briefly held the turn lock; a handler parked in
 		// tryAcquireTurn waits on the release broadcast, so nudge it. The
 		// reader is not the write holder, so there is no releaseTurn here.
 		paneRT.notifyTurnReleased()
+		paneRT.configMu.Lock()
+		cfg := agentConfigMsgBasic(a)
 		accum := a.SnapshotUsageAccum()
 		applyContextStats(&cfg, a.ContextStats(ctx), &accum)
 		fillModelPricing(a, &cfg) // pure cache lookup, like the other echoes
@@ -85,6 +86,7 @@ func (s *Server) handleWSWorkingDir(ws *wsConn, ctx context.Context, pane **sess
 		cfg.WorkingDir = absDir
 		s.decorateConfig(&cfg)
 		_ = ws.writeJSON(cfg)
+		paneRT.configMu.Unlock()
 		if len(skipped) > 0 {
 			writeNoticeError(ws, "workspace", workingDirSkipMessage(absDir, skipped))
 		}

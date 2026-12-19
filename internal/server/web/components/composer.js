@@ -11,7 +11,7 @@
 //
 // Wiring: app.js calls initComposer(deps) once at startup.
 //   deps.showToast(message, kind) — the toast stack
-import { icon } from '/components/icons.js';
+import { icon } from './icons.js';
 
 const inputArea = document.getElementById('message-input');
 const slashSuggest = document.getElementById('slash-suggest');

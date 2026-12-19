@@ -228,10 +228,17 @@ func (s *Server) writeSessionCommandResult(ws *wsConn, ctx context.Context, rt *
 	// The response/history above were already enqueued, so the send-queue
 	// FIFO keeps the ordering stable.
 	go func() {
+		rt.configMu.Lock()
+		defer rt.configMu.Unlock()
+		// Build the final config from current state under the session's
+		// config lock: another config change / validation push may have
+		// landed while the tokenization ran, and this frame must not revert it.
+		cfg := agentConfigMsgBasic(a)
+		fillModelPricing(a, &cfg)
+		s.decorateConfig(&cfg)
 		stats := a.ContextStats(ctx)
 		accum := a.SnapshotUsageAccum()
 		applyContextStats(&cfg, stats, &accum)
-		fillModelPricing(a, &cfg)
 		// This probe may finish after the client has switched chats again.
 		ctxMsg := WSMessage{Type: "context", SessionID: cfg.SessionID}
 		applyContextStats(&ctxMsg, stats, &accum)

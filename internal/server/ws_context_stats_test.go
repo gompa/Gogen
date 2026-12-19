@@ -141,3 +141,44 @@ func TestApplyContextStatsWireFormat(t *testing.T) {
 		})
 	}
 }
+
+// TestApplyContextStatsCarriesRevision pins the stale-frame ordering field:
+// context frames carry the window revision so clients can drop a slow probe
+// computed before the window resolved.
+func TestApplyContextStatsCarriesRevision(t *testing.T) {
+	var msg WSMessage
+	applyContextStats(&msg, agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+		Limit: 100000, LimitResolved: true, Revision: 42, Used: 5,
+	}}, nil)
+	if msg.ContextRevision != 42 {
+		t.Fatalf("ContextRevision = %d, want 42", msg.ContextRevision)
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"contextRevision":42`) {
+		t.Fatalf("marshaled message missing contextRevision: %s", b)
+	}
+}
+
+// TestApplyContextStatsCarriesOrdering pins the epoch/sequence fields used by
+// clients to order async snapshots across reconnects and usage-only frames.
+func TestApplyContextStatsCarriesOrdering(t *testing.T) {
+	var msg WSMessage
+	applyContextStats(&msg, agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+		Limit: 100000, LimitResolved: true, Revision: 3, Epoch: "ctx-abc", Sequence: 11, Used: 5,
+	}}, nil)
+	if msg.ContextEpoch != "ctx-abc" || msg.ContextSequence != 11 {
+		t.Fatalf("ordering = (%q,%d), want (ctx-abc,11)", msg.ContextEpoch, msg.ContextSequence)
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, sub := range []string{`"contextEpoch":"ctx-abc"`, `"contextSequence":11`} {
+		if !strings.Contains(string(b), sub) {
+			t.Fatalf("marshaled message missing %s: %s", sub, b)
+		}
+	}
+}

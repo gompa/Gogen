@@ -20,8 +20,8 @@
 // ResizeObserver and the rAF re-pin probe skip the expensive TOC work
 // mid-drag, and initSidebarResize (app.js) toggles it via
 // sidebarDragStart / sidebarDragEnd.
-import { chatDiffWheelEdge } from '/editor.js';
-import { updateTocActive, syncTocRailBox, hideTocTooltip } from '/components/toc.js';
+import { chatDiffWheelEdge } from '../editor.js';
+import { updateTocActive, syncTocRailBox, hideTocTooltip } from './toc.js';
 
 const messagesDiv = document.getElementById('messages');
 const inputArea = document.getElementById('message-input');

@@ -7,7 +7,7 @@
 // the three stay identical; app.js wires each instance to its own state
 // and message channel through the factory configs.
 
-import { icon } from '/components/icons.js';
+import { icon } from './icons.js';
 
 // Labels for the default reasoning_effort levels (off/low/medium/high).
 // Values outside the defaults (e.g. a model's "max" from models.dev)

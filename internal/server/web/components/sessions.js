@@ -28,8 +28,8 @@
 //   deps.getMessagesDiv()              — the #messages element
 //   deps.getMessageRawStore()          — the per-message raw-text WeakMap
 
-import { openDialog } from '/components/dialog.js';
-import { icon } from '/components/icons.js';
+import { openDialog } from './dialog.js';
+import { icon } from './icons.js';
 
 let deps = null;
 
