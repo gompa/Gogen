@@ -67,6 +67,16 @@ function lintFile(file) {
     if (/^\s*debugger\s*;?\s*$/.test(line)) {
       report(file, lineNo, 'debugger statement');
     }
+    if (/^\s*(\/\/|\*|\/\*)/.test(line)) return; // comment line
+    // The UI must also work under a path prefix (homebase /i/<id>/):
+    // import specifiers and sockets resolve against the document, never the
+    // origin root.
+    if (/\bfrom\s+['"]\//.test(line) || /\bimport\s*\(\s*['"]\//.test(line)) {
+      report(file, lineNo, 'root-absolute import specifier — use a relative path');
+    }
+    if (/\blocation\.host\b/.test(line)) {
+      report(file, lineNo, 'location.host — resolve against document.baseURI so a path prefix works');
+    }
   });
 
   const declRe = /^\s*(export\s+)?(?:const|let|var|function|async\s+function)\s+([A-Za-z_$][\w$]*)/;
@@ -90,6 +100,16 @@ function lintFile(file) {
 
 for (const file of FILES) {
   lintFile(file);
+}
+
+// --- 5. index.html asset URLs are document-relative ---
+// Same rule as the JS check: a root-absolute href/src breaks under a path
+// prefix (homebase /i/<id>/).
+if (fs.existsSync(`${WEB}/index.html`)) {
+  fs.readFileSync(`${WEB}/index.html`, 'utf8').split('\n').forEach((line, i) => {
+    const m = line.match(/\b(?:href|src)="\//);
+    if (m) report(`${WEB}/index.html`, i + 1, 'root-absolute asset URL — use a relative path');
+  });
 }
 
 if (problems > 0) {

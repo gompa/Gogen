@@ -36,8 +36,8 @@ const check = (desc, ok) => {
 // ── 0. Ordering contract: index.html must load the bootstrap module BEFORE
 // app.js (module scripts run in document order). ──
 {
-  const bootAt = html.indexOf('src="/ws-bootstrap.js"');
-  const appAt = html.indexOf('src="/app.js"');
+  const bootAt = html.indexOf('src="ws-bootstrap.js"');
+  const appAt = html.indexOf('src="app.js"');
   check('index.html loads ws-bootstrap.js before app.js', bootAt !== -1 && appAt !== -1 && bootAt < appAt);
 }
 

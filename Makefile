@@ -120,6 +120,7 @@ test-vscode:
 	node scripts/test_vscode_editor_bridge.js
 	node scripts/test_vscode_queue_id.js
 	node scripts/test_vscode_pending_sends.js
+	node scripts/test_vscode_context_epoch_order.js
 	node scripts/test_vscode_code_index_view.js
 	node scripts/test_vscode_scroll_defer.js
 	@if [ -n "$$CI" ] || [ -d tmp/gogen-jsdom/node_modules/jsdom ]; then \

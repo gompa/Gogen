@@ -39,6 +39,7 @@ class GogenHost {
     this.chatId = "";
     this.switchTimer = null;
     this.lastContext = null;
+    this.contextEpochs = [];
     this.turnActive = false;
     this.tokensPerSec = 0;
     this.editorBridge = new EditorBridge(log, () => this.folderPath(), (file, signal) => this.askOutsidePath(file, signal));
@@ -195,6 +196,9 @@ class GogenHost {
     this.refreshModels = false;
     this.lastConfig = null;
     this.lastContext = null;
+    // Runtime epochs already accepted for this chat (oldest first): the last
+    // entry is current; an earlier epoch resurfacing is a stale late frame.
+    this.contextEpochs = [];
     this.turnActive = false;
     this.tokensPerSec = 0;
     this.chatId = "";
@@ -326,6 +330,7 @@ class GogenHost {
         msg.sessionId && this.chatId !== msg.sessionId) {
       this.chatId = msg.sessionId;
       this.lastContext = null;
+      this.contextEpochs = [];
       this.lastConfig = null;
       this.model = "";
       this.modelProvider = "";
@@ -391,8 +396,10 @@ class GogenHost {
         this.setTurn(false);
         break;
       case "context":
-        this.lastContext = msg;
-        this.emit(this.contextView(msg));
+        if (!this.isStaleContext(msg)) {
+          this.rememberContext(msg);
+          this.emit(this.contextView(msg));
+        }
         break;
       case "condensed":
         if (msg.content) this.emit({ type: "condensed", text: msg.content });
@@ -426,8 +433,10 @@ class GogenHost {
         // Empty sessions may attach without a history frame.
         if (msg.sessionId) this.finishSwitch(msg.sessionId);
         if (msg.usedSource || msg.usageSource || msg.contextLimit || msg.provisionalLimit || msg.contextSource) {
-          this.lastContext = msg;
-          this.emit(this.contextView(msg));
+          if (!this.isStaleContext(msg)) {
+            this.rememberContext(msg);
+            this.emit(this.contextView(msg));
+          }
         } else if (this.lastContext && (msg.model !== this.model || (msg.modelProvider || "") !== this.modelProvider)) {
           this.lastContext = null;
           this.emit({ type: "context" });
@@ -535,12 +544,55 @@ class GogenHost {
     }
   }
 
+  // isStaleContext reports whether msg is an older snapshot than the context
+  // already shown for the same session. Within one runtime epoch the
+  // monotonic contextSequence orders every snapshot (usage included). A new
+  // epoch resets the baseline after a restart/session reload, while an epoch
+  // this chat already moved past is rejected even if lastContext was cleared.
+  isStaleContext(msg) {
+    const prev = this.lastContext;
+    if (!msg) return false;
+    if (prev && prev.sessionId && msg.sessionId && prev.sessionId !== msg.sessionId) return false;
+    if (msg.contextEpoch && Array.isArray(this.contextEpochs) && this.contextEpochs.length > 0) {
+      const epochs = this.contextEpochs;
+      if (epochs.includes(msg.contextEpoch) && msg.contextEpoch !== epochs[epochs.length - 1]) return true;
+    }
+    if (!prev) return false;
+    if (msg.contextEpoch && prev.contextEpoch) {
+      if (msg.contextEpoch !== prev.contextEpoch) return false;
+      if (msg.contextSequence && prev.contextSequence) {
+        return msg.contextSequence < prev.contextSequence;
+      }
+    }
+    if (!msg.contextRevision || !prev.contextRevision) return false;
+    return msg.contextRevision < prev.contextRevision;
+  }
+
+  // rememberContext stores an accepted context frame and appends its runtime
+  // epoch to the chat's accepted-epoch history (fresh on a session change), so
+  // a late frame from an epoch already moved past stays stale.
+  rememberContext(msg) {
+    if (msg && msg.contextEpoch) {
+      const prev = this.lastContext;
+      const sameSession = !prev || !prev.sessionId || !msg.sessionId || prev.sessionId === msg.sessionId;
+      const base = sameSession && Array.isArray(this.contextEpochs) ? this.contextEpochs : [];
+      const last = base[base.length - 1];
+      this.contextEpochs = last !== msg.contextEpoch && !base.includes(msg.contextEpoch)
+        ? base.concat(msg.contextEpoch)
+        : base;
+    }
+    this.lastContext = msg;
+  }
+
   // contextView is the context frame the web toolbar already renders:
   // the meter, the near-compact flag, and the session totals.
   contextView(msg) {
     return {
       type: "context",
       sessionLabel: msg.sessionLabel || "",
+      contextRevision: msg.contextRevision || 0,
+      contextEpoch: msg.contextEpoch || "",
+      contextSequence: msg.contextSequence || 0,
       usedTokens: msg.usedTokens || 0,
       contextLimit: msg.contextLimit || 0,
       provisionalLimit: msg.provisionalLimit || 0,

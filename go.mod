@@ -18,6 +18,7 @@ require (
 	// tagged release yet. Drop the pin once v1.5.4 ships.
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/gortexhq/tree-sitter-dockerfile v0.1.0
+	github.com/hashicorp/yamux v0.1.2
 	github.com/makiuchi-d/gozxing v0.1.1
 	github.com/openai/openai-go/v3 v3.108.0
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e

@@ -238,8 +238,9 @@ $env:PATH = "C:\Program Files\Git\usr\bin;" + $env:PATH
 | `--verbose` | Show full tool output in CLI mode |
 | `-p <prompt>` | Run a single prompt and exit (non-interactive) |
 | `--save-config` | Write effective config to `.gogen/gogen.conf` and guidelines to `.gogen/gogen.md` |
-| `--save-config-secrets` | Include secrets when using `--save-config` (`openai_api_key`, `web_auth_token`, `status_display_token`, `web_search_api_key`, MCP `env`, provider `api_key`) |
+| `--save-config-secrets` | Include secrets when using `--save-config` (`openai_api_key`, `web_auth_token`, `status_display_token`, `web_search_api_key`, `hub_key`, MCP `env`, provider `api_key`) |
 | `--save-config-path <file>` | Output path for `--save-config` config file (default `.gogen/gogen.conf`; project mode only — global mode always writes to `~/.config/gogen/config.yaml`) |
+| `--hub [<api-key>]` | Connect this instance to the hub tunnel (the endpoint is built in) and imply `--web`: the tunnel serves the local web UI. `--hub <api-key>` also **stores** the key in the config, like pasting it in Settings → Hub; a bare `--hub` enables the tunnel with the key already stored (and errors when there is none). A key on the command line is visible in the process list — prefer `GOGEN_HUB` or the Hub settings tab |
 
 The first positional argument is also treated as the working directory (overridden by `--dir`); a second positional argument runs as a single prompt, equivalent to `-p`.
 
@@ -382,6 +383,8 @@ status_display: auto  # off | auto (probe for the screen at startup) | on
 status_display_host: statusscreen.local  # mDNS name, IP, or base URL of the display
 status_display_token: ""                 # only if the display has a shared secret set
 status_display_source: ""                # display row name; empty = auto (gogen-<project folder>)
+hub_enabled: off   # hub tunnel on/off (the Hub settings tab toggles it live)
+hub_key: ""        # hub API key; a secret, written only with --save-config-secrets
 skills: off        # skill tool (list/read over .gogen/skills + ~/.config/gogen/skills)
 terminal: off      # persistent terminal tool; also bash_persistent on Unix
 code_index: off    # search_meaning: embed this folder into .gogen/index
@@ -1036,6 +1039,8 @@ are live-editable in **Settings → Status display**.
 | `GOGEN_WEB_TLS_KEY` | *(empty)* | Path to PEM key file for TLS; also `web_tls_key_file` in `.gogen/gogen.conf` |
 | `GOGEN_WEB_MAX_ACTIVE_SESSIONS` | `8` | Cap on concurrently active sessions (panes); also `web_max_active_sessions` in `.gogen/gogen.conf` |
 | `GOGEN_WEB_APPROVAL_HOLD_SECS` | `0` | Keep pending delete approvals alive for N seconds after the last client detaches (a reconnecting client is re-notified and can answer); `0` auto-denies immediately on detach. Also `web_approval_hold_secs` in `.gogen/gogen.conf` |
+| `GOGEN_HUB` | *(empty)* | Equivalent of `--hub`: an API key enables the tunnel for this run **and stores the key** (forced-secret config write, like pasting it in Settings → Hub); `1`/`true`/`on` enables it with the already-stored key, `off`/`0` disables it for the run. The stored key is a secret: never pushed to the browser (the Hub settings tab shows only "key stored") and written to the config file only by a secret-forcing save (`--hub <api-key>`, `GOGEN_HUB=<key>`, a settings save, or `--save-config-secrets`); also `hub_key` in `.gogen/gogen.conf` |
+| `GOGEN_HUB_URL` | *(built in)* | Developer override of the hub endpoint (tests and smoke runs). Not a user setting: the hub URL is built in and has no config key or settings field |
 
 A non-loopback bind (e.g. `--host 0.0.0.0`) requires a token. Without
 `GOGEN_WEB_TOKEN`, one is auto-generated and persisted (`.gogen/web_token`,

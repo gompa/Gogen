@@ -30,27 +30,41 @@ function check(cond, msg) {
 
 // ── 1. modulepreload hrefs from index.html ──
 const indexHtml = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
-const preloadHrefs = [];
+
+// Resolve a URL the way the browser does: a hint against the document, an
+// import against the importing module. Returns a root-relative path.
+function resolveFrom(fromRel, spec) {
+  if (spec.startsWith('/')) return path.posix.normalize(spec);
+  const dir = path.posix.dirname('/' + fromRel);
+  return path.posix.normalize(path.posix.join(dir, spec));
+}
+
+const rawHrefs = [];
 const linkRe = /<link\s+rel="modulepreload"\s+href="([^"]+)"/g;
 let m;
-while ((m = linkRe.exec(indexHtml)) !== null) preloadHrefs.push(m[1]);
-const preloadSet = new Set(preloadHrefs);
+while ((m = linkRe.exec(indexHtml)) !== null) rawHrefs.push(m[1]);
 
 console.log('index.html hints:');
-check(preloadHrefs.length > 0, 'index.html declares at least one modulepreload hint');
+check(rawHrefs.length > 0, 'index.html declares at least one modulepreload hint');
+// Hints are document-relative so the UI also works when it is served under a
+// path prefix (homebase /i/<id>/).
+const absHrefs = rawHrefs.filter((h) => h.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(h));
+check(absHrefs.length === 0, 'every modulepreload hint is document-relative' + (absHrefs.length ? ' — absolute: ' + absHrefs.join(', ') : ''));
+const preloadHrefs = rawHrefs.map((h) => resolveFrom('index.html', h));
+const preloadSet = new Set(preloadHrefs);
 check(preloadSet.size === preloadHrefs.length, 'no duplicate modulepreload hrefs (' + preloadHrefs.length + ' listed)');
 
 // ── 2. Every hinted href resolves to an embedded file ──
 console.log('hinted files exist:');
 for (const href of preloadHrefs) {
-  if (!href.startsWith('/')) { check(false, `href not absolute: ${href}`); continue; }
   const file = path.join(WEB, href.slice(1));
   check(fs.existsSync(file), `hint ${href} → ${path.relative(ROOT, file)} exists`);
 }
 
 // ── 3. The static graph is fully covered by the hints ──
-// Union of every root-absolute import specifier across the graph's own
-// source files (app.js is the entry; editor.js + components are its modules).
+// Union of every relative import specifier across the graph's own source
+// files (app.js is the entry; editor.js + components are its modules),
+// resolved to the root-relative path the hint would carry.
 const sources = ['app.js', 'editor.js'];
 for (const f of fs.readdirSync(path.join(WEB, 'components')).filter((x) => x.endsWith('.js')).sort()) {
   sources.push(path.join('components', f));
@@ -58,9 +72,9 @@ for (const f of fs.readdirSync(path.join(WEB, 'components')).filter((x) => x.end
 const graph = new Set();
 for (const rel of sources) {
   const src = fs.readFileSync(path.join(WEB, rel), 'utf8');
-  for (const re of [/\bfrom\s+['"](\/[^'"]+)['"]/g, /\bimport\s+['"](\/[^'"]+)['"]/g]) {
+  for (const re of [/\bfrom\s+['"](\.[^'"]+)['"]/g, /\bimport\s+['"](\.[^'"]+)['"]/g]) {
     let mm;
-    while ((mm = re.exec(src)) !== null) graph.add(mm[1]);
+    while ((mm = re.exec(src)) !== null) graph.add(resolveFrom(rel, mm[1]));
   }
 }
 
