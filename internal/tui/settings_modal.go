@@ -391,7 +391,7 @@ func (m *Model) closeSettings() tea.Cmd {
 	m.modal = ModalNone
 	if m.settingsContextChanged {
 		m.settingsContextChanged = false
-		return m.requestContextStats()
+		return m.syncContextAfterSettings()
 	}
 	return nil
 }

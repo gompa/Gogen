@@ -7,7 +7,7 @@ import (
 
 	"gogen/internal/config"
 	"gogen/internal/contextmgr"
-	"gogen/internal/onoff"
+	"gogen/internal/liveconfig"
 )
 
 func contextManagement(mode string) string {
@@ -61,23 +61,15 @@ func (r settingsRow) setPin(c *config.Config, pin bool) {
 
 func (h *settingsHost) applyContextPolicy(key string, c *config.Config) {
 	// A Custom edit changes the value and pin together. Publish them under
-	// one manager lock without touching the session's resolved limit.
+	// one manager lock without touching the session's resolved limit. The
+	// per-key settings mutation is the shared liveconfig ContextField.
+	field := liveconfig.ContextField(key)
+	if field == nil {
+		return
+	}
 	h.eachContext(func(s *contextmgr.Settings) {
 		s.ContextOverrides = c.ContextOverrides
-		switch key {
-		case "contextManagement":
-			s.ContextManagement = c.ContextManagement
-		case "compactThreshold":
-			s.CompactThreshold = c.CompactThreshold
-		case "compactKeepRecentMessages":
-			s.CompactKeepRecentMessages = c.CompactKeepRecentMessages
-		case "maxToolResultBytes":
-			s.MaxToolResultBytes = c.MaxToolResultBytes
-		case "compactReserveTokens":
-			s.CompactReserveTokens = c.CompactReserveTokens
-		case "smartCompact":
-			s.SmartCompact = onoff.Enabled(c.SmartCompact)
-		}
+		field(s, c)
 	})
 	if ws := h.ws(); ws != nil && (key == "contextManagement" || key == "contextOverrides" || key == "maxToolResultBytes") {
 		// The executor is shared across models. An inactive manual cap must

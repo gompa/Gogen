@@ -38,6 +38,10 @@ type cliFlags struct {
 	saveConfigSecrets bool
 	prompt            string
 	saveConfigPath    string
+	// hub is what --hub carried: empty when the flag was not given, the
+	// config.HubBareValue marker for a bare `--hub` (enable with the stored
+	// key) or the API key itself (--hub <api-key>: enable and store it).
+	hub string
 }
 
 func parseCLIOptions() (cliFlags, string) {
@@ -49,9 +53,17 @@ func parseCLIOptions() (cliFlags, string) {
 	flag.StringVar(&opts.url, "url", "", "OpenAI API base URL (e.g. https://api.openai.com/v1)")
 	flag.BoolVar(&opts.global, "global", false, "Run in global mode (ignore project config, use ~/.config/gogen/)")
 	flag.BoolVar(&opts.saveConfig, "save-config", false, "Write effective config to .gogen/gogen.conf and guidelines to .gogen/gogen.md, then exit")
-	flag.BoolVar(&opts.saveConfigSecrets, "save-config-secrets", false, "Include secrets (API keys, web/status tokens, MCP env) when using --save-config")
+	flag.BoolVar(&opts.saveConfigSecrets, "save-config-secrets", false, "Include secrets (API keys, web/status/hub keys, MCP env) when using --save-config")
 	flag.StringVar(&opts.prompt, "p", "", "Run a single prompt and exit (non-interactive)")
 	flag.StringVar(&opts.saveConfigPath, "save-config-path", "", "Output path for --save-config config file (default .gogen/gogen.conf)")
+	flag.StringVar(&opts.hub, "hub", "", "Connect this instance to the hub tunnel (implies --web); --hub uses the stored key, --hub <api-key> stores that key")
+
+	// --hub accepts an optional value. Go's flag package only takes the
+	// --hub=<value> form for a string flag (a bool-style flag would not
+	// consume the key token), so normalise the two spellings first:
+	//   --hub gb_…  ->  --hub=gb_…   (enable + store the key)
+	//   --hub       ->  --hub=1      (enable with the stored key)
+	os.Args = normalizeHubArgs(os.Args)
 
 	flag.Parse()
 
@@ -191,6 +203,8 @@ func run() error {
 		OpenAIURL:  opts.url,
 		CLIVerbose: verboseOverride,
 		WebBind:    opts.host,
+		// --hub carries the key (or the bare enable marker); GOGEN_HUB wins.
+		Hub: opts.hub,
 	}
 	cfg := projectfile.Merge(pf, fileFlags)
 	if pf != nil {
@@ -203,6 +217,26 @@ func run() error {
 
 	if handleSaveConfigFlag(opts, isGlobalMode, workingDir, cfg, pf) {
 		return nil
+	}
+	// A key passed as a flag is visible in `ps` to every user on the machine.
+	// Warn once (not a refusal): GOGEN_HUB and the Hub settings tab keep the
+	// key out of the process list.
+	if config.HubValueIsKey(opts.hub) {
+		startupNotices = append(startupNotices, "Warning: --hub is visible in the process list; prefer GOGEN_HUB or the Hub settings tab.")
+	}
+	// --hub <api-key> and GOGEN_HUB=<api-key> both STORE the key, the way the
+	// Hub settings tab does (a forced-secret config write), so the next run's
+	// bare --hub (or the persisted hub_enabled toggle) finds it. A key that
+	// already came from the file is left alone, and a bare --hub /
+	// GOGEN_HUB=1 carries no key to store.
+	if key := hubKeyToStore(pf, cfg); key != "" {
+		persistHubKey(pf, isGlobalMode, workingDir, key)
+	}
+	// A bare --hub with nothing stored has no key to dial with: say so once
+	// here (the settings tab and the log repeat it) instead of failing later
+	// with a status the terminal user never sees.
+	if notice := hubKeyNotice(opts, cfg); notice != "" {
+		startupNotices = append(startupNotices, notice)
 	}
 
 	// Workspace instruction files (AGENTS.md / CLAUDE.md) are merged below
@@ -248,6 +282,17 @@ func run() error {
 	defer stop()
 	defer a.FlushPending()
 
+	// --hub implies the web host: the tunnel serves the local web UI, so
+	// there is nothing to tunnel without it. The UI stays on the configured
+	// web_bind; only the starting mode changes.
+	webMode := webModeFor(opts)
+	// The tunnel host lives in the web server. With the tunnel enabled but no
+	// web host there is nothing to tunnel and no settings tab to show it in,
+	// so say so once instead of leaving a silent no-op.
+	if cfg.HubActive() && !webMode {
+		log.Printf("hub: enabled but the web host is not running; start gogen with --web to use the tunnel")
+	}
+
 	if opts.prompt != "" {
 		printStartupNotices(startupNotices)
 		// Headless: no OnModelChanged hook — the background validation only
@@ -256,7 +301,7 @@ func run() error {
 		return runSinglePrompt(ctx, a, opts.prompt, cfg)
 	}
 
-	if opts.web {
+	if webMode {
 		printStartupNotices(startupNotices)
 		return runWeb(ctx, a, cfg, restoredModel, webTokenStatePath(isGlobalMode, workingDir))
 	}
@@ -267,6 +312,110 @@ func run() error {
 	// tui.SetStartupNotices).
 	runTUI(ctx, a, cfg, restoredModel, startupNotices)
 	return nil
+}
+
+// normalizeHubArgs rewrites --hub into the --hub=<value> form so both
+// spellings work: `--hub gb_…` carries the key, a bare `--hub` means "enable
+// with the stored key" (config.HubBareValue). Go's flag package cannot express
+// an optional value on its own: a bool-style flag never consumes the next
+// token (so `--hub gb_…` would leave the key as a positional argument), and a
+// string flag always consumes it (so a bare `--hub` would eat the next flag).
+//
+// The consequence: a positional argument directly after a bare --hub is read
+// as the key. Put --hub last, use --hub=<key>, or write --hub=1 to say
+// "stored key" explicitly.
+func normalizeHubArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			// Everything after the terminator is positional: never rewritten.
+			return append(out, args[i:]...)
+		}
+		if a == "--hub" || a == "-hub" {
+			if i+1 < len(args) && args[i+1] != "" && !strings.HasPrefix(args[i+1], "-") {
+				out = append(out, a+"="+args[i+1])
+				i++
+				continue
+			}
+			out = append(out, a+"="+config.HubBareValue)
+			continue
+		}
+		if a == "--hub=" || a == "-hub=" {
+			// An explicit empty value reads as "no key": same as a bare --hub.
+			out = append(out, a+config.HubBareValue)
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// hubNoKeyNotice is the loud startup line for a `--hub` run with no key to
+// dial with: a bare --hub and nothing stored (and no GOGEN_HUB key).
+const hubNoKeyNotice = "Error: --hub needs an API key: run gogen --hub <api-key> or paste one in Settings → Hub"
+
+// hubKeyNotice returns the startup notice for a --hub run that cannot
+// authenticate, or "" when there is nothing to say. Only a --hub run gets it:
+// without the flag the Hub settings tab owns the enable switch and reports a
+// missing key itself (the server's status and log line).
+func hubKeyNotice(opts cliFlags, cfg *config.Config) string {
+	if opts.hub == "" || (cfg != nil && strings.TrimSpace(cfg.HubKey) != "") {
+		return ""
+	}
+	return hubNoKeyNotice
+}
+
+// hubKeyToStore returns the hub API key this run should persist: the key the
+// merge picked up from --hub <api-key> or GOGEN_HUB=<api-key> when it differs
+// from the one the config file already stores. Empty means nothing to store —
+// the key came from the file itself, or the run carried no key at all (bare
+// --hub / GOGEN_HUB=1).
+func hubKeyToStore(pf *projectfile.ProjectFile, cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	key := strings.TrimSpace(cfg.HubKey)
+	if key == "" {
+		return ""
+	}
+	stored := ""
+	if pf != nil {
+		stored = strings.TrimSpace(pf.Config.HubKey)
+	}
+	if key == stored {
+		return ""
+	}
+	return key
+}
+
+// persistHubKey stores the key from --hub <api-key> / GOGEN_HUB=<api-key> in
+// the config file — the same place the Hub settings tab keeps it — so the next
+// run's bare --hub works. The write is forced-secret (0600) and built from the
+// FILE's own settings plus the key (projectfile.ConfigFromFile), not from the
+// merged run config: this run's environment (an OPENAI_API_KEY, say) and its
+// command line (--host, --url) must not be baked into the file by a flag that
+// only meant to store a hub key.
+func persistHubKey(pf *projectfile.ProjectFile, isGlobalMode bool, workingDir, key string) {
+	cfg := projectfile.ConfigFromFile(pf)
+	cfg.HubKey = key
+	var err error
+	if isGlobalMode {
+		err = projectfile.SaveGlobalConfig(cfg, projectfile.WriteOptions{IncludeSecrets: true})
+	} else {
+		err = projectfile.SaveConfig(projectfile.DefaultSavePath(workingDir), "", cfg, "", projectfile.WriteOptions{IncludeSecrets: true})
+	}
+	if err != nil {
+		log.Printf("hub: could not store the API key: %v", err)
+	}
+}
+
+// webModeFor reports whether this run starts the web host: --web, or --hub
+// (the hub tunnel serves the local web UI, so it needs the web host). The
+// persisted hub_enabled toggle does NOT imply it — the toggle is a web-UI
+// setting, so it only ever applies where the web host already runs.
+func webModeFor(opts cliFlags) bool {
+	return opts.web || opts.hub != ""
 }
 
 // printStartupNotices writes startup notices to stderr for the non-TUI

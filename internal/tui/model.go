@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"gogen/internal/agent"
 	"gogen/internal/textutil"
@@ -695,6 +696,7 @@ func (m *Model) refreshContextStats() {
 	if m.agent == nil {
 		m.contextStats = agent.TurnContext{}
 		m.contextLine = ""
+		m.contextStatsSID = ""
 		return
 	}
 	ctx := m.ctx
@@ -704,6 +706,30 @@ func (m *Model) refreshContextStats() {
 	stats := m.agent.ContextStats(ctx)
 	m.contextStats = stats
 	m.contextLine = agent.FormatContextBrief(stats)
+	m.contextStatsSID = m.agent.SessionID
+}
+
+// syncContextAfterSettings runs the central context-window reconciliation for
+// every live session after a context budget/mode edit and returns the focused
+// session's reconciled stats. Off the Update thread: probes are network I/O.
+func (m *Model) syncContextAfterSettings() tea.Cmd {
+	if m == nil || m.agent == nil {
+		return nil
+	}
+	var agents []*agent.Agent
+	m.eachLiveAgent(func(a *agent.Agent) { agents = append(agents, a) })
+	focused := m.agent
+	sid := focused.SessionID
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, a := range agents {
+			if a != nil && a.Context != nil {
+				a.SyncContextWindow(ctx, agent.ContextSyncSettings)
+			}
+		}
+		return contextStatsMsg{stats: focused.ContextStats(ctx), sid: sid}
+	}
 }
 
 // refreshContextStatsMidTurn refreshes the context indicator from the agent
@@ -727,6 +753,7 @@ func (m *Model) refreshContextStatsMidTurn() {
 	}
 	m.contextStats = stats
 	m.contextLine = agent.FormatContextBrief(stats)
+	m.contextStatsSID = m.agent.SessionID
 }
 
 // flushAndQuit persists any unsaved state before the program exits —

@@ -8,9 +8,9 @@ import (
 	"gogen/internal/codeindex"
 	"gogen/internal/config"
 	"gogen/internal/contextmgr"
+	"gogen/internal/liveconfig"
 	"gogen/internal/onoff"
 	"gogen/internal/server"
-	"gogen/internal/treesitter"
 )
 
 // This file is the data + live-apply half of the settings panel; the modal
@@ -112,6 +112,14 @@ var settingsTable = []settingsRow{
 		set: func(c *config.Config, v string) {
 			if n, err := strconv.Atoi(v); err == nil {
 				c.CommandIdleTimeoutSecs = n
+			}
+		}},
+	{key: "commandMaxDurationSecs", group: "Security", label: "Command max duration", kind: settingsInt,
+		min: 0, max: 86400, step: 30,
+		get: func(c *config.Config) string { return strconv.Itoa(c.CommandMaxDurationSecs) },
+		set: func(c *config.Config, v string) {
+			if n, err := strconv.Atoi(v); err == nil {
+				c.CommandMaxDurationSecs = n
 			}
 		}},
 
@@ -468,10 +476,10 @@ func (m *Model) storeSettingsRuntimeConfig(c config.Config) {
 	}
 }
 
-// applySetting pushes ONE committed setting to its live target. It mirrors the
-// web registry's applyLive closures (config_registry.go) with the TUI's
-// session sweep; the switch is keyed by the same config keys so the two
-// implementations can be compared row by row.
+// applySetting pushes ONE committed setting to its live target through the
+// shared live-config policy (internal/liveconfig). The context-policy group
+// stays here because the TUI publishes the Custom pin list together with any
+// budget edit; applyContextPolicy applies the shared ContextField mutation.
 //
 // Every case tolerates a nil workspace (tests/embeds): the overlay write that
 // precedes it is then the only effect, which is exactly the pre-panel
@@ -480,162 +488,13 @@ func applySetting(h *settingsHost, key string, c *config.Config) {
 	if h == nil || c == nil {
 		return
 	}
-	ws := h.ws()
 	switch key {
-	case "commandSafety", "commandAllowlist":
-		if ws != nil {
-			ws.Exec.SetCommandGuard(c.CommandSafetyMode, agent.ParseAllowlist(c.CommandAllowlist))
-		}
-	case "commandApproval":
-		if ws != nil {
-			ws.Exec.SetCommandApproval(!strings.EqualFold(c.CommandApproval, "off"))
-		}
-	case "deleteApproval":
-		if ws != nil {
-			ws.Exec.SetDeleteApproval(!strings.EqualFold(c.DeleteApproval, "off"))
-		}
-	case "commandSandbox":
-		if ws != nil {
-			ws.Exec.SetSandbox(c.CommandSandbox)
-		}
-	case "commandIdleTimeoutSecs":
-		if ws != nil {
-			ws.Exec.SetIdleTimeout(config.SecondsDuration(c.CommandIdleTimeoutSecs))
-		}
-	case "contextLimit":
-		h.eachAgent(func(a *agent.Agent) {
-			if a.Context != nil {
-				// A user can explicitly pin the current detected value.
-				a.Context.SetConfiguredLimit(c.ContextLimit)
-			}
-		})
 	case "contextManagement", "contextOverrides", "compactThreshold", "compactKeepRecentMessages",
 		"maxToolResultBytes", "compactReserveTokens", "smartCompact":
 		h.applyContextPolicy(key, c)
-	case "compactLastResort":
-		h.eachContext(func(s *contextmgr.Settings) { s.CompactLastResort = c.CompactLastResort })
-	case "contextMode":
-		deepDive := c.DeepDiveContext()
-		h.eachAgent(func(a *agent.Agent) { a.SetDeepDive(deepDive) })
-	case "webFetch":
-		agent.ConfigureWebFetch(onoff.Enabled(c.WebFetch), c.WebFetchMode, c.WebAllowedDomains)
-	case "webFetchMode":
-		agent.ConfigureWebFetch(onoff.Enabled(c.WebFetch), c.WebFetchMode, c.WebAllowedDomains)
-	case "webAllowedDomains":
-		agent.ConfigureWebFetch(onoff.Enabled(c.WebFetch), c.WebFetchMode, c.WebAllowedDomains)
-	case "webSearch":
-		agent.ConfigureWebSearchEnabled(onoff.Enabled(c.WebSearch))
-	case "webSearchBackend", "webSearchApiKey":
-		agent.ConfigureWebSearch(c.WebSearchBackend, c.WebSearchAPIKey)
-	case "treesitter", "treesitterLangs":
-		treesitter.Configure(onoff.Enabled(c.TreeSitter), c.TreeSitterLangs)
-	case "outputSpill":
-		agent.ConfigureOutputSpill(onoff.Enabled(c.OutputSpill))
-	case "board":
-		if ws != nil {
-			h.applyBoard(onoff.Enabled(c.Board))
-		}
-	case "skills":
-		if ws != nil {
-			ws.SetSkillsEnabled(onoff.Enabled(c.Skills))
-		}
-	case "terminal":
-		if ws != nil {
-			ws.SetTerminalEnabled(onoff.Enabled(c.Terminal))
-		}
-	case "codeIndex":
-		if ws != nil {
-			ws.SetCodeIndexEnabled(onoff.Enabled(c.CodeIndex))
-			ws.SyncCodeIndexWatch()
-		}
-	case "reviewAgent":
-		if ws != nil {
-			ws.SetReviewAgentEnabled(onoff.Enabled(c.ReviewAgent))
-		}
-	case "testCommand", "lintCommand":
-		test, lint := c.TestCommand, c.LintCommand
-		h.eachAgent(func(a *agent.Agent) { a.SetTestLintCommands(test, lint) })
-	case "agentInstructions":
-		on := onoff.Enabled(c.AgentInstructions)
-		h.eachAgent(func(a *agent.Agent) {
-			a.SetInstructionsEnabled(on)
-			if on {
-				// The section is only rendered while the flag is on, so enabling
-				// it must re-render from the agent's current working dir.
-				a.RefreshWorkspaceInstructions(a.WorkingDirSnapshot())
-			}
-		})
-	case "sessionMaxCount", "sessionMaxAgeDays":
-		if ws != nil && ws.Store != nil {
-			ws.Store.SetRetention(c.SessionMaxCount, c.SessionMaxAgeDays)
-			// The web apply prunes immediately; the TUI has no registry, so it
-			// passes the live session ids as the keep set (same contract as
-			// Server.pruneSessions). Without this a lowered cap would not take
-			// effect until the store's next save.
-			if h.m != nil && h.m.lives != nil {
-				keep := make([]string, 0, len(h.m.lives.sessions))
-				for _, s := range h.m.lives.sessions {
-					if s != nil && s.agent != nil && s.agent.SessionID != "" {
-						keep = append(keep, s.agent.SessionID)
-					}
-				}
-				ws.Store.Prune(ws.GetWorkingDir(), keep...)
-			}
-		}
-	case "preserveReasoning":
-		mode := c.PreserveReasoning
-		h.eachAgent(func(a *agent.Agent) {
-			if p, ok := a.Provider.(interface{ SetPreserveReasoningMode(string) }); ok {
-				p.SetPreserveReasoningMode(mode)
-			}
-		})
-	case "boardMaxItems":
-		if ws != nil {
-			ws.ApplyBoardItemLimit()
-		}
-	case "subagent":
-		on := onoff.Enabled(c.Subagent)
-		if ws != nil {
-			ws.SetSubagentEnabled(on)
-		}
-		if on && h.m != nil {
-			// The flag alone cannot expose the tool: featureTools also requires
-			// a non-nil spawner. Enabling installs the host spawner on the
-			// workspace (sessions created later inherit it) and on every live
-			// session agent. Disabling only clears the flag — the tool
-			// disappears while children already running keep their host, the
-			// same model the web server uses.
-			h.m.installLiveSubagentSpawner()
-		}
-	case "subagentMaxDepth":
-		if ws != nil {
-			ws.SetSubagentMaxDepth(c.SubagentMaxDepth)
-		}
-	case "subagentMaxConcurrent":
-		if ws != nil {
-			ws.SetSubagentMaxConcurrent(c.SubagentMaxConcurrent)
-		}
-	case "automations":
-		on := onoff.Enabled(c.Automations)
-		if ws != nil {
-			ws.SetAutomationsEnabled(on)
-		}
-		// The scheduler is a host resource, not an agent flag: drive the host
-		// handle too (nil in tests, where only the flag changes).
-		if h.m != nil {
-			h.m.automations.Sync(on)
-		}
-	case "joinQueued":
-		if ws != nil {
-			ws.SetJoinQueued(c.JoinQueuedEnabled())
-		}
-	case "codeIndexProvider", "codeIndexWatch":
-		// Everything else in the Index group is read from the overlay on the
-		// next search; these two also arm/disarm the filesystem watch.
-		if ws != nil {
-			ws.SyncCodeIndexWatch()
-		}
+		return
 	}
+	liveconfig.Apply(tuiLiveTarget{h: h}, key, c)
 }
 
 // eachLiveAgent runs fn for every live session agent: the focused one and the

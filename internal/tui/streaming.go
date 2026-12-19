@@ -1424,8 +1424,9 @@ func (m *Model) handleStreamEnd() {
 	m.dismissApproval(false)
 	m.streaming = false
 	m.clearProgress()
-	// ContextStats is read-only and local (no provider I/O) — safe on the
-	// Update thread once StreamProcessInput has returned.
+	// ContextStats is local and non-blocking (an unresolved window may
+	// schedule a coalesced background retry) — safe on the Update thread
+	// once StreamProcessInput has returned.
 	m.refreshContextStats()
 	if m.agent != nil {
 		if err := m.agent.ConsumePersistError(); err != nil {

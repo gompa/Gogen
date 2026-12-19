@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 
 	"gogen/internal/agent"
 
@@ -653,6 +654,11 @@ func (m *Model) handleCondensedNoteMsg(msg condensedNoteMsg) (tea.Model, tea.Cmd
 	return m, nil
 }
 
+// contextStatsEpochCap bounds the per-pane accepted-epoch history: it only
+// ever needs to hold the current epoch plus enough predecessors to reject a
+// straggler.
+const contextStatsEpochCap = 8
+
 func (m *Model) handleContextStatsMsg(msg contextStatsMsg) (tea.Model, tea.Cmd) {
 	// Optional async refresh (session commands); stream end updates sync.
 	// Drop a probe that landed after focus moved on: the request runs
@@ -661,8 +667,43 @@ func (m *Model) handleContextStatsMsg(msg contextStatsMsg) (tea.Model, tea.Cmd) 
 	if m.agent != nil && msg.sid != "" && msg.sid != m.agent.SessionID {
 		return m, nil
 	}
+	// Drop a stale async snapshot. Within one manager epoch the monotonic
+	// Sequence orders every snapshot (usage included); a different epoch is a
+	// reloaded session runtime and resets the baseline — but an epoch this
+	// pane already moved past is stale even when prev was cleared, so the
+	// accepted epochs are remembered per session (same rule as the web UI).
+	// Hand-built snapshots/tests without epoch fields fall back to Revision.
+	prev, next := m.contextStats.Snapshot, msg.stats.Snapshot
+	sameSession := msg.sid == "" || m.contextStatsSID == "" || msg.sid == m.contextStatsSID
+	epochs := m.contextStatsEpochs
+	if !sameSession {
+		epochs = nil
+	}
+	if next.Epoch != "" && len(epochs) > 0 &&
+		slices.Contains(epochs, next.Epoch) && epochs[len(epochs)-1] != next.Epoch {
+		return m, nil
+	}
+	if next.Epoch != "" && prev.Epoch != "" && next.Epoch == prev.Epoch {
+		if next.Sequence > 0 && prev.Sequence > 0 && next.Sequence < prev.Sequence {
+			return m, nil
+		}
+	} else if (next.Epoch == "" || prev.Epoch == "") &&
+		next.Revision > 0 && prev.Revision > next.Revision && sameSession {
+		return m, nil
+	}
+	if next.Epoch != "" && !slices.Contains(epochs, next.Epoch) {
+		epochs = append(epochs, next.Epoch)
+		if len(epochs) > contextStatsEpochCap {
+			epochs = epochs[len(epochs)-contextStatsEpochCap:]
+		}
+	}
+	m.contextStatsEpochs = epochs
 	m.contextStats = msg.stats
 	m.contextLine = agent.FormatContextBrief(msg.stats)
+	m.contextStatsSID = msg.sid
+	if m.contextStatsSID == "" && m.agent != nil {
+		m.contextStatsSID = m.agent.SessionID
+	}
 	return m, nil
 }
 

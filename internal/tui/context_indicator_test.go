@@ -147,3 +147,141 @@ func TestModelChangedRefreshesContextIndicator(t *testing.T) {
 		t.Fatalf("modelChangedMsg command delivered %T, want contextStatsMsg", msg)
 	}
 }
+
+// TestContextStatsMsgDropsStaleWindowRevision pins the async ordering guard:
+// a probe that started before the window resolved (provisional revision) can
+// land after the resolved probe (higher revision) and must not overwrite it.
+func TestContextStatsMsgDropsStaleWindowRevision(t *testing.T) {
+	a := newSwitchTestAgent(t)
+	a.SessionID = "sess-rev"
+	m := &Model{agent: a, ctx: context.Background()}
+
+	fresh := contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 10, Limit: 100000, Revision: 5, LimitResolved: true,
+		}},
+	}
+	m.handleContextStatsMsg(fresh)
+	if m.contextStats.Snapshot.Revision != 5 || m.contextStats.Snapshot.Used != 10 {
+		t.Fatalf("setup: fresh stats did not apply: %+v", m.contextStats.Snapshot)
+	}
+
+	stale := contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 10, Limit: 16384, Revision: 4,
+		}},
+	}
+	m.handleContextStatsMsg(stale)
+	if m.contextStats.Snapshot.Revision != 5 || m.contextStats.Snapshot.Limit != 100000 {
+		t.Fatalf("stale revision overwrote the resolved window: %+v", m.contextStats.Snapshot)
+	}
+
+	newer := contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 20, Limit: 100000, Revision: 6, LimitResolved: true,
+		}},
+	}
+	m.handleContextStatsMsg(newer)
+	if m.contextStats.Snapshot.Revision != 6 || m.contextStats.Snapshot.Used != 20 {
+		t.Fatalf("newer revision did not apply: %+v", m.contextStats.Snapshot)
+	}
+}
+
+// TestContextStatsMsgSequenceAndEpochOrdering pins the async snapshot guard:
+// within one manager epoch a lower Sequence is stale (even when Revision is
+// equal, covering usage-only frames); a different epoch (reloaded session /
+// restarted server) resets the baseline and must be accepted.
+func TestContextStatsMsgSequenceAndEpochOrdering(t *testing.T) {
+	a := newSwitchTestAgent(t)
+	a.SessionID = "sess-seq"
+	m := &Model{agent: a, ctx: context.Background()}
+
+	fresh := contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 20, Limit: 100000, Revision: 1, Epoch: "e1", Sequence: 10,
+		}},
+	}
+	m.handleContextStatsMsg(fresh)
+	if m.contextStats.Snapshot.Sequence != 10 {
+		t.Fatalf("fresh snapshot did not apply: %+v", m.contextStats.Snapshot)
+	}
+
+	stale := contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 5, Limit: 100000, Revision: 1, Epoch: "e1", Sequence: 9,
+		}},
+	}
+	m.handleContextStatsMsg(stale)
+	if m.contextStats.Snapshot.Used != 20 || m.contextStats.Snapshot.Sequence != 10 {
+		t.Fatalf("stale sequence overwrote newer usage: %+v", m.contextStats.Snapshot)
+	}
+
+	// A new runtime epoch resets per-instance sequence/revision comparison.
+	reloaded := contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 1, Limit: 16384, Revision: 1, Epoch: "e2", Sequence: 1,
+		}},
+	}
+	m.handleContextStatsMsg(reloaded)
+	if m.contextStats.Snapshot.Epoch != "e2" {
+		t.Fatalf("new epoch frame was dropped: %+v", m.contextStats.Snapshot)
+	}
+}
+
+// TestContextStatsMsgDropsStaleEpochStraggler pins the per-pane epoch history:
+// once the pane has accepted a newer manager epoch, a late frame from the
+// epoch it moved past must not flip the indicator back — the epochs differ,
+// so the sequence/revision comparison cannot catch it. A different session
+// starts a fresh history.
+func TestContextStatsMsgDropsStaleEpochStraggler(t *testing.T) {
+	a := newSwitchTestAgent(t)
+	a.SessionID = "sess-epochs"
+	m := &Model{agent: a, ctx: context.Background()}
+
+	m.handleContextStatsMsg(contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 30, Limit: 100000, Revision: 3, Epoch: "e1", Sequence: 7,
+		}},
+	})
+	// The session is reloaded: a new manager exposes a new epoch.
+	m.handleContextStatsMsg(contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 5, Limit: 16384, Revision: 1, Epoch: "e2", Sequence: 1,
+		}},
+	})
+	if got := m.contextStats.Snapshot; got.Epoch != "e2" || got.Used != 5 {
+		t.Fatalf("reloaded epoch did not apply: %+v", got)
+	}
+	// A straggler from the replaced manager (a higher sequence, but an epoch
+	// the pane already moved past) must be dropped.
+	m.handleContextStatsMsg(contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 30, Limit: 100000, Revision: 4, Epoch: "e1", Sequence: 8,
+		}},
+	})
+	if got := m.contextStats.Snapshot; got.Epoch != "e2" || got.Used != 5 {
+		t.Fatalf("stale epoch straggler overwrote the current snapshot: %+v", got)
+	}
+
+	// Switching sessions starts a fresh history: an epoch name reused by the
+	// other session's manager is not stale for this pane.
+	a.SessionID = "sess-other"
+	m.handleContextStatsMsg(contextStatsMsg{
+		sid: a.SessionID,
+		stats: agent.TurnContext{Snapshot: contextmgr.ContextSnapshot{
+			Used: 44, Limit: 100000, Revision: 1, Epoch: "e1", Sequence: 1,
+		}},
+	})
+	if m.contextStats.Snapshot.Used != 44 {
+		t.Fatalf("other session's epoch was treated as stale: %+v", m.contextStats.Snapshot)
+	}
+}

@@ -326,6 +326,17 @@ type Model struct {
 	// Context stats
 	contextStats agent.TurnContext
 	contextLine  string
+	// contextStatsSID is the session contextStats/contextLine were probed
+	// for. Together with the snapshot Revision it lets the handler drop an
+	// async probe that lands after a newer window revision or pane switch.
+	contextStatsSID string
+	// contextStatsEpochs holds the context-manager epochs this pane has
+	// already accepted for contextStatsSID, oldest first: the last entry is
+	// current, and an earlier epoch resurfacing is a late frame from a
+	// manager instance that is gone (a reloaded/resumed session), so the
+	// handler drops it instead of flipping the indicator back. Mirrors the
+	// web UI's per-pane epoch history.
+	contextStatsEpochs []string
 	// contextEst supports a live, approximate context-indicator update while
 	// a turn is streaming. We snapshot the authoritative Used count at
 	// stream start and at every round boundary (ContextStats is safe to call

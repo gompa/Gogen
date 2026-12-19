@@ -98,6 +98,9 @@ func NewWithWorkspace(a *agent.Agent, cfg *config.Config, ws *server.Workspace) 
 	// so the status bar re-renders even while the terminal is idle.
 	if a != nil {
 		a.OnModelChanged = t.ForceRender
+		// Background context-window reconciliations (retry/route/settings
+		// sync) also need a status-bar refresh even without a model change.
+		a.SetContextChangedHook(t.ForceRender)
 	}
 	// The job-notice hook is installed in Run: it needs the root
 	// liveSession (focus gate + replay buffer), which exists only once the

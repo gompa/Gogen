@@ -1458,22 +1458,23 @@ func (m *Model) spawnSavedSession(id string) tea.Cmd {
 	}
 	a := m.workspace.NewSessionAgent(&snap, id)
 	// Background validation (ValidateRestoredModelAsync) may clear or
-	// auto-select the restored model after the UI opened; re-render when it
-	// lands (the TUI runner hooks the same event for the root agent).
-	if snap.Model != "" {
-		// Capture the sender HERE (Update thread): the hook fires from
-		// the validation goroutine, and m.program is written once in
-		// TUI.Run without synchronization — reading it inside the closure
-		// would race that write (the same hazard spawnLiveSession
-		// documents for its job-notice sender). Run assigns m.program
-		// before the event loop starts, so the captured value is final.
-		sender := m.program
-		a.ValidateRestoredModelAsync(snap.Model, func() {
-			if sender != nil {
-				sender.Send(modelChangedMsg{})
-			}
-		})
-	}
+	// auto-select the restored model and resolves the context window after
+	// the UI opened; re-render when it lands (the TUI runner hooks the same
+	// event for the root agent). Runs even when the snapshot carried no
+	// model: an empty model still drives the context-limit probe /
+	// sole-model auto-select, so the indicator does not stay provisional.
+	// Capture the sender HERE (Update thread): the hook fires from the
+	// validation goroutine, and m.program is written once in TUI.Run without
+	// synchronization — reading it inside the closure would race that write
+	// (the same hazard spawnLiveSession documents for its job-notice
+	// sender). Run assigns m.program before the event loop starts, so the
+	// captured value is final.
+	sender := m.program
+	a.ValidateRestoredModelAsync(snap.Model, func() {
+		if sender != nil {
+			sender.Send(modelChangedMsg{})
+		}
+	})
 	m.spawnLiveSession(a)
 	i := len(m.lives.sessions) - 1
 	// switchToLive rebuilds the transcript from the restored Messages and
@@ -1565,6 +1566,15 @@ func (m *Model) spawnLiveSession(a *agent.Agent) *liveSession {
 		a.SetSubagentSpawner(m.spawner)
 	}
 	s := m.lives.Add(a, "")
+	// Background context-window syncs on this slot re-render the TUI through
+	// the same modelChangedMsg path a validation uses. Capture the sender on
+	// the Update thread (m.program is written once in Run).
+	sender := m.program
+	a.SetContextChangedHook(func() {
+		if sender != nil {
+			sender.Send(modelChangedMsg{})
+		}
+	})
 	if m.cfg != nil && m.cfg.JobNoticesEnabled() {
 		// Capture the sender HERE (Update thread): the hook fires from a
 		// background goroutine and must not read m.program, which is

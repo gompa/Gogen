@@ -62,6 +62,11 @@ var settingsExcluded = map[string]string{
 	"mcpToolMode":           "new-session-only; no TUI MCP lifecycle",
 	"mcpProbeTimeoutSecs":   "web MCP connection test only",
 	"mcpProbeMaxConcurrent": "web MCP connection test only",
+	// Hub tunnel: the tunnel host lives in the web server
+	// (internal/server/concentrator_host.go) — the TUI has no tunnel, so
+	// these two values would never be read here.
+	"hubEnabled": "web mode only (the tunnel host lives in the web server)",
+	"hubAPIKey":  "web mode only (the tunnel host lives in the web server)",
 }
 
 // TestSettingsTableMatchesServerRegistry is the drift guard between the two
